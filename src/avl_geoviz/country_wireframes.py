@@ -461,6 +461,54 @@ def _line_coords_to_xyz(coords, globe_radius, max_segment_deg=0.0):
     return points
 
 
+def _split_at_antimeridian(coords):
+    """Split a [lon, lat, ...] line wherever a step crosses +/-180.
+
+    A step whose longitude jumps by more than 180 degrees takes the short way
+    round, across the antimeridian. On a flat map that would draw a line
+    across the whole width, so end the piece at the crossing (on +/-180,
+    latitude interpolated) and start a new piece on the other edge.
+    """
+    pieces = []
+    current = []
+    prev = None
+    for coord in coords:
+        try:
+            lon, lat, *_ = coord
+            lon = float(lon)
+            lat = float(lat)
+        except Exception:
+            continue
+        if prev is not None:
+            plon, plat = prev
+            if abs(lon - plon) > 180.0:
+                edge = 180.0 if plon > 0.0 else -180.0
+                # Distance from each endpoint to the crossing, the short way.
+                to_edge = abs(edge - plon)
+                from_edge = abs(lon + edge)  # lon measured from the opposite edge
+                span = to_edge + from_edge
+                t = to_edge / span if span > 0.0 else 0.5
+                lat_x = plat + (lat - plat) * t
+                current.append((edge, lat_x))
+                pieces.append(current)
+                current = [(-edge, lat_x)]
+        current.append((lon, lat))
+        prev = (lon, lat)
+    if current:
+        pieces.append(current)
+    return [piece for piece in pieces if len(piece) >= 2]
+
+
+def _flat_safe_lines(line_coords, coord_settings):
+    """line_coords, split at the antimeridian when drawing a flat map."""
+    if coord_settings is None or coord_settings.coordinate_space != "FLAT":
+        return line_coords
+    out = []
+    for coords in line_coords:
+        out.extend(_split_at_antimeridian(coords))
+    return out
+
+
 def _line_coords_to_latlon_xy(coords, coord_settings, bounds=None, max_segment_deg=0.0):
     if not coords:
         return []
@@ -1393,7 +1441,7 @@ def _boundary_wire_mesh(
     edges = []
     offset = 0
 
-    for coords in line_coords:
+    for coords in _flat_safe_lines(line_coords, coord_settings):
         local_points = _line_coords_to_simplified_xyz(
             coords,
             globe_radius,
@@ -1460,7 +1508,7 @@ def _create_curve_outline_object_from_lines(
 
     created_any = False
 
-    for coords in line_coords:
+    for coords in _flat_safe_lines(line_coords, coord_settings):
         points = _line_coords_to_simplified_xyz(
             coords,
             globe_radius,
@@ -1804,13 +1852,31 @@ def _fetch_osm_geojson_with_osmnx(settings, osm):
     if not tags:
         raise RuntimeError("Tag Filters is empty; pick a preset or add tags.")
 
+    # ox.settings is process-wide; set ours only for this fetch and put the
+    # previous values back so other osmnx users in the session aren't
+    # silently pointed at this endpoint/timeout.
+    overrides = {
+        "requests_timeout": osm_area.timeout_seconds(osm),
+        # osmnx wants the API root and appends /interpreter itself.
+        "overpass_url": osm_area.endpoint(osm).rstrip("/").removesuffix("/interpreter"),
+    }
+    saved = {}
+    for key, value in overrides.items():
+        if hasattr(ox.settings, key):
+            saved[key] = getattr(ox.settings, key)
+            setattr(ox.settings, key, value)
     try:
-        ox.settings.requests_timeout = osm_area.timeout_seconds(osm)
-    except Exception:
-        pass
-    # osmnx wants the API root and appends /interpreter itself.
-    ox.settings.overpass_url = osm_area.endpoint(osm).rstrip("/").removesuffix("/interpreter")
+        gdf, fetch_error = _osmnx_fetch(ox, west, south, east, north, tags)
+    finally:
+        for key, value in saved.items():
+            setattr(ox.settings, key, value)
 
+    if gdf is None:
+        raise RuntimeError(f"osmnx fetch failed: {fetch_error}") from fetch_error
+    return _osmnx_gdf_to_geojson(settings, osm, gdf)
+
+
+def _osmnx_fetch(ox, west, south, east, north, tags):
     gdf = None
 
     fetch_attempts = [
@@ -1826,10 +1892,10 @@ def _fetch_osm_geojson_with_osmnx(settings, osm):
             break
         except Exception as exc:
             fetch_error = exc
+    return gdf, fetch_error
 
-    if gdf is None:
-        raise RuntimeError(f"osmnx fetch failed: {fetch_error}") from fetch_error
 
+def _osmnx_gdf_to_geojson(settings, osm, gdf):
     print(f"[Geo Wireframes] osmnx fetch complete: {len(gdf)} feature(s).")
 
     if gdf.empty:
@@ -2592,6 +2658,7 @@ def _apply_node_group_input_defaults(modifier, node_group, values):
         # Blender 5.2+ keeps GN modifier inputs in modifier.properties.inputs
         # (each a property group holding "value"); modifier[identifier] = value
         # raises TypeError there, which used to be swallowed here silently.
+        value = geo_coord.coerce_gn_input_value(getattr(item, "socket_type", None), value)
         properties = getattr(modifier, "properties", None)
         try:
             if properties is not None:

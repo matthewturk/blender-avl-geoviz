@@ -104,6 +104,17 @@ from . import data_visualization_menu as dv_menu
 
 _TRACKED = set()
 
+# Auto-update is debounced: the depsgraph handler only records when a tracked
+# generator's inputs last changed, and a single one-shot timer runs the full
+# batch once things have been quiet for _DEBOUNCE_SECONDS. That keeps the
+# reporter x partner solve - and the hair_curves / node group ID churn it
+# does - out of depsgraph_update_post (where Blender advises against creating
+# or removing IDs) and stops it running on every mouse-move while a country
+# object is dragged.
+_DEBOUNCE_SECONDS = 0.3
+_DIRTY_AT = {}      # generator object name -> time.monotonic() of last change
+_SELF_WRITTEN = set()  # generators whose next depsgraph update is our own write
+
 
 # ---------------------------------------------------------------------------
 #  Settings
@@ -1157,6 +1168,13 @@ def _on_depsgraph_update(scene, depsgraph):
             _TRACKED.discard(name)
             continue
 
+        if name in _SELF_WRITTEN:
+            # Swapping obj.data rebuilds depsgraph relations, so the update
+            # that follows our own write reports every object (the watched
+            # countries included) as changed. Skip that one update.
+            _SELF_WRITTEN.discard(name)
+            continue
+
         settings_changed = obj in changed_ids
 
         raw_obj = settings.raw_data_object
@@ -1176,7 +1194,36 @@ def _on_depsgraph_update(scene, depsgraph):
             for w in watched
         )
         if settings_changed or data_changed:
-            _safe_recompute(obj, depsgraph)
+            _schedule_recompute(name)
+
+
+def _schedule_recompute(name):
+    _DIRTY_AT[name] = time.monotonic()
+    if not bpy.app.timers.is_registered(_flush_pending_recomputes):
+        bpy.app.timers.register(_flush_pending_recomputes, first_interval=_DEBOUNCE_SECONDS)
+
+
+def _flush_pending_recomputes():
+    """One-shot (self-rescheduling while work is pending) timer: recompute
+    every generator whose inputs have been unchanged for _DEBOUNCE_SECONDS."""
+    now = time.monotonic()
+    next_wait = None
+    for name, changed_at in list(_DIRTY_AT.items()):
+        wait = changed_at + _DEBOUNCE_SECONDS - now
+        if wait > 0:
+            next_wait = wait if next_wait is None else min(next_wait, wait)
+            continue
+        del _DIRTY_AT[name]
+        obj = bpy.data.objects.get(name)
+        settings = getattr(obj, "cpbe_settings", None) if obj is not None else None
+        if settings is None or not settings.is_cpbe_generator or not settings.auto_update:
+            continue
+        # The write below makes the next depsgraph update report this
+        # generator's inputs as changed; without this it would recompute
+        # forever (see _on_depsgraph_update).
+        _SELF_WRITTEN.add(name)
+        _safe_recompute(obj, bpy.context.evaluated_depsgraph_get())
+    return next_wait
 
 
 @persistent
@@ -1228,6 +1275,12 @@ def unregister():
         bpy.app.handlers.load_post.remove(_rebuild_tracked_registry)
     if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
+    if bpy.app.timers.is_registered(_flush_pending_recomputes):
+        bpy.app.timers.unregister(_flush_pending_recomputes)
+    if bpy.app.timers.is_registered(_rebuild_tracked_registry):
+        bpy.app.timers.unregister(_rebuild_tracked_registry)
+    _DIRTY_AT.clear()
+    _SELF_WRITTEN.clear()
     dv_menu.remove_entry(OBJECT_OT_cpbe_add.bl_idname)
 
     del bpy.types.Object.cpbe_settings

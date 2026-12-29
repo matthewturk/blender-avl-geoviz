@@ -6,7 +6,7 @@ import urllib.request
 
 import bpy
 
-from .geo_coord import store_lonlat_attributes
+from .geo_coord import coerce_gn_input_value, store_lonlat_attributes
 from . import _osm_safety_shared, geo_tiles, osm_area
 
 # --- Library Check Helpers ---
@@ -101,10 +101,35 @@ def download_satellite(bbox, zoom, output_path):
 
 # --- Elevation API Utilities ---
 
+# Open-Elevation takes 400 points per request. Requests run one after another
+# on the main thread (15 s timeout each), so cap them: past this many a
+# terrain grid gets slow and impolite. 25 requests = 10,000 points, a
+# resolution-100 grid.
+_ELEVATION_CHUNK = 400
+_MAX_ELEVATION_REQUESTS = 25
+
+
+def elevation_request_count(resolution):
+    """Requests a resolution x resolution terrain grid needs (create_grid_mesh
+    makes resolution**2 vertices)."""
+    return -(-(resolution * resolution) // _ELEVATION_CHUNK)
+
+
 def fetch_elevations_open_elevation(coords_list):
+    """Elevation per (lat, lon), in order; None where the API gave none.
+
+    Returns None if a request failed outright. Raises RuntimeError past
+    _MAX_ELEVATION_REQUESTS.
+    """
     url = "https://api.open-elevation.com/api/v1/lookup"
-    chunk_size = 400
+    chunk_size = _ELEVATION_CHUNK
     all_results = []
+    requests_needed = -(-len(coords_list) // chunk_size)
+    if requests_needed > _MAX_ELEVATION_REQUESTS:
+        raise RuntimeError(
+            f"{len(coords_list)} terrain points need {requests_needed} elevation API "
+            f"requests (limit {_MAX_ELEVATION_REQUESTS}). Lower terrain Resolution."
+        )
 
     total_chunks = max(1, (len(coords_list) + chunk_size - 1) // chunk_size)
     print(f"[FlatGIS] Querying elevation API for {len(coords_list)} point(s) in {total_chunks} chunk(s)...")
@@ -120,14 +145,26 @@ def fetch_elevations_open_elevation(coords_list):
         try:
             with urllib.request.urlopen(req, timeout=15) as response:
                 res_data = json.loads(response.read().decode("utf-8"))
-                results = res_data.get("results", [])
+                results = res_data.get("results", []) or []
+                # Keep the output aligned with coords_list: a short reply
+                # leaves the rest of the chunk as None (unknown), never
+                # shifts later chunks onto the wrong vertices.
+                results = list(results[: len(chunk)])
+                results.extend([{}] * (len(chunk) - len(results)))
                 all_results.extend(results)
             print(f"[FlatGIS] Elevation chunk {i // chunk_size + 1}/{total_chunks} done.")
         except Exception as e:
             print(f"[FlatGIS] Elevation chunk query failed: {e}")
             return None
 
-    return [item.get("elevation", 0.0) for item in all_results]
+    out = []
+    for item in all_results:
+        elev = item.get("elevation") if isinstance(item, dict) else None
+        try:
+            out.append(float(elev) if elev is not None else None)
+        except (TypeError, ValueError):
+            out.append(None)
+    return out
 
 
 # --- Geometry Nodes Compatibility Utilities ---
@@ -162,10 +199,18 @@ def get_socket_identifier(tree, name, in_out='INPUT'):
                 return socket.identifier
     return None
 
+def _socket_type(tree, identifier):
+    if hasattr(tree, "interface"):
+        for item in tree.interface.items_tree:
+            if item.item_type == 'SOCKET' and item.identifier == identifier:
+                return getattr(item, "socket_type", None)
+    return None
+
 def set_geonode_modifier_input(mod, tree, socket_name, value):
     identifier = get_socket_identifier(tree, socket_name, 'INPUT')
     if not identifier:
         return
+    value = coerce_gn_input_value(_socket_type(tree, identifier), value)
     # Blender 5.2+ moved GN modifier inputs off ID properties (mod[identifier]
     # now raises TypeError) onto modifier.properties.inputs, where each input
     # is a property group holding the value under "value".
@@ -902,14 +947,29 @@ def import_flat_gis_geojson_data(context, geojson_data, settings, bbox_bounds=No
                 coords_to_query.append((lat, lon))
                 
             elevations = fetch_elevations_open_elevation(coords_to_query)
-            if elevations:
-                min_el = min(elevations)
+            known = sorted(e for e in (elevations or []) if e is not None)
+            if known:
+                min_el = known[0]
+                # Points the API had no value for sit at the median height,
+                # not at 0 (which would punch holes down to the lowest point).
+                fill = known[len(known) // 2]
+                missing = 0
                 for idx, elev in enumerate(elevations):
+                    if elev is None:
+                        elev = fill
+                        missing += 1
                     grid_mesh.vertices[idx].co.z = elev - min_el
                 grid_mesh.update()
                 print("[FlatGIS] Terrain elevations applied.")
+                if missing:
+                    msg = f"Elevation API had no value for {missing} of {len(elevations)} terrain points; used the median height there."
+                    print(f"[FlatGIS] {msg}")
+                    if warnings is not None:
+                        warnings.append(msg)
             else:
                 print("[FlatGIS] Terrain elevations fetch failed. Using flat terrain.")
+                if warnings is not None:
+                    warnings.append("Elevation fetch failed; terrain is flat.")
                 
         shadow_terrain_obj = bpy.data.objects.new("Shadow_Terrain", grid_mesh)
         shadow_coll.objects.link(shadow_terrain_obj)
@@ -1264,9 +1324,6 @@ _BUILDABLE_KEYS = {
     "natural": ("points", ("node",)),  # trees only; see _buildable_selectors
 }
 
-# Open-Elevation takes 400 points per request; past this many requests a
-# terrain grid gets slow and impolite.
-_MAX_ELEVATION_REQUESTS = 25
 
 
 def _quote(text):
@@ -1344,12 +1401,17 @@ def _flat_preflight(settings, osm):
             )
 
     if settings.import_terrain and settings.fetch_elevation:
-        points = (settings.terrain_resolution + 1) ** 2
-        requests = -(-points // 400)
+        requests = elevation_request_count(settings.terrain_resolution)
         if requests > _MAX_ELEVATION_REQUESTS:
+            raise RuntimeError(
+                f"Terrain resolution {settings.terrain_resolution} needs {requests} "
+                f"elevation API requests (limit {_MAX_ELEVATION_REQUESTS}). Lower "
+                "Resolution or turn off Get Elevation."
+            )
+        if requests > 5:
             messages.append(
                 f"Terrain resolution {settings.terrain_resolution} needs {requests} "
-                "elevation API requests; lower Resolution if that's more than you need."
+                "elevation API requests, made one after another; this can take a while."
             )
     return messages
 

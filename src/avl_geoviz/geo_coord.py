@@ -377,3 +377,31 @@ def unregister():
 
 if __name__ == "__main__":
     register()
+
+
+# --- Geometry Nodes modifier inputs -------------------------------------------
+
+_INT_SOCKETS = {"NodeSocketInt", "NodeSocketIntFactor", "NodeSocketIntPercentage",
+                "NodeSocketIntUnsigned", "NodeSocketIntCircle", "NodeSocketIntDistance"}
+
+
+def coerce_gn_input_value(socket_type, value):
+    """Cast value to what a GN modifier input of socket_type stores.
+
+    On Blender 5.2+ ``modifier.properties.inputs[id]["value"] = 2`` on a
+    float socket stores an int IDProperty, which the modifier then evaluates
+    as 0 without any error. Cast up front so callers can pass plain ints.
+    """
+    if not isinstance(socket_type, str) or isinstance(value, bool):
+        return value
+    if socket_type.startswith("NodeSocketFloat") and isinstance(value, int):
+        return float(value)
+    if socket_type in _INT_SOCKETS and isinstance(value, float) and value.is_integer():
+        return int(value)
+    if socket_type.startswith("NodeSocketVector") or socket_type.startswith("NodeSocketColor") \
+            or socket_type == "NodeSocketRotation":
+        try:
+            return tuple(float(v) for v in value)
+        except TypeError:
+            return value
+    return value
