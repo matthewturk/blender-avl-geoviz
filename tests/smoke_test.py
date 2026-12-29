@@ -155,6 +155,19 @@ def globe_flat_node_groups():
     return f"{len(mesh.polygons)} faces, all on the globe"
 
 
+def _stack_layer_names(obj):
+    """Names of the raster layer groups shown on *obj* through the scene's
+    Layers stack."""
+    layers = sys.modules[PKG + ".geo_layers"]
+    names = []
+    for material in obj.data.materials:
+        node = layers.stack_node(material)
+        if node is not None:
+            names += [n.node_tree.name for n in node.node_tree.nodes
+                      if n.bl_idname == "ShaderNodeGroup" and n.node_tree is not None]
+    return names
+
+
 def geotiff_layer():
     import numpy as np
     import rasterio
@@ -177,9 +190,9 @@ def geotiff_layer():
     assert image.packed_file is not None, "image isn't packed"
     assert tuple(image["geo_bounds"]) == (-100, 30, -80, 50), tuple(image["geo_bounds"])
     globe = bpy.data.objects["GeoReferenceGlobe"]
-    layers = [n for m in globe.data.materials for n in m.node_tree.nodes
-              if n.bl_idname == "ShaderNodeGroup" and n.node_tree.name == "GeoTIFF: " + name]
-    assert layers, "layer not added to the reference globe"
+    assert "GeoTIFF: " + name in _stack_layer_names(globe), "layer not shown on the reference globe"
+    assert any(layer.kind == "RASTER" and layer.name == name for layer in bpy.context.scene.geo_layers), \
+        "layer not in the Layers list"
     # Projected rasters are refused unless reprojecting is turned on.
     utm = tif("EPSG:32616", (3e5, 4e6, 4e5, 4.1e6))
     try:
@@ -192,6 +205,108 @@ def geotiff_layer():
     assert warped["geo_reprojected_from"] == "EPSG:32616", warped.get("geo_reprojected_from")
     return (f"{image.size[0]}x{image.size[1]} layer on the reference globe; projected raster "
             "refused, then reprojected when asked")
+
+
+def layers_list():
+    """The scene Layers list: one stack shared by surfaces, list order is
+    draw order, visibility/opacity, patches as one layer, vector discovery,
+    a legacy per-material chain below the stack, and the stack surviving a
+    rebuilt globe material."""
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    layers = sys.modules[PKG + ".geo_layers"]
+    geo_raster = sys.modules[PKG + ".geo_raster"]
+    scene = bpy.context.scene
+
+    def raster(bounds, value):
+        fd, path = tempfile.mkstemp(suffix=".tif")
+        os.close(fd)
+        with rasterio.open(path, "w", driver="GTiff", width=4, height=4, count=3, dtype="uint8",
+                           crs="EPSG:4326", transform=from_bounds(*bounds, 4, 4)) as dst:
+            dst.write(np.full((3, 4, 4), value, np.uint8))
+        return path, geo_raster.read_geotiff(path)
+
+    for obj in bpy.context.selected_objects:
+        obj.select_set(False)
+    globe = bpy.data.objects["GeoReferenceGlobe"]
+    path_a, ra = raster((0, 0, 10, 10), 10)
+    path_b, rb = raster((5, 5, 15, 15), 250)
+    _, _, _, a = geo_raster.drape_raster(bpy.context, "LayerA", path_a, ra, [globe])
+    uid_a = a.uid
+    _, _, _, b = geo_raster.drape_raster(bpy.context, "LayerB", path_b, rb, [globe])
+    uid_b = b.uid
+    stack = scene.geo_layer_stack
+
+    def order():
+        return [n.node_tree.name for n in sorted(
+            (n for n in stack.nodes if n.bl_idname == "ShaderNodeGroup"), key=lambda n: n.location.x)]
+
+    # Bottom first in the stack; the newest layer is on top of the list.
+    assert scene.geo_layers[0].uid == uid_b, [l.name for l in scene.geo_layers]
+    assert order()[-2:] == ["GeoTIFF: LayerA", "GeoTIFF: LayerB"], order()
+    # The globe has one stack node, whatever the number of layers.
+    material = globe.data.materials[0]
+    assert sum(layers.is_stack_node(n) for n in material.node_tree.nodes) == 1
+    # Moving B down puts it under A.
+    scene.geo_layers_index = 0
+    assert bpy.ops.geo.layer_move(direction="DOWN") == {"FINISHED"}
+    assert order()[-2:] == ["GeoTIFF: LayerB", "GeoTIFF: LayerA"], order()
+    # Hiding drops it from the stack; opacity edits the node in place.
+    layer_a = layers.find_layer(scene, uid_a)
+    layer_a.shown = False
+    assert "GeoTIFF: LayerA" not in order(), order()
+    layer_a.shown = True
+    node = next(n for n in stack.nodes if n.name.startswith(uid_a))
+    layer_a.opacity = 0.25
+    assert abs(node.inputs["Opacity"].default_value - 0.25) < 1e-6
+    # Patches of one request: one list entry, two groups in the stack.
+    path_c, rc = raster((20, 0, 30, 10), 128)
+    _, _, _, c1 = geo_raster.drape_raster(bpy.context, "Req 1-1", path_c, rc, [globe], layer_name="Req")
+    path_d, rd = raster((30, 0, 40, 10), 128)
+    _, _, _, c2 = geo_raster.drape_raster(bpy.context, "Req 1-2", path_d, rd, [globe],
+                                          layer_uid=c1.uid, layer_name="Req")
+    assert c1.uid == c2.uid and len([l for l in scene.geo_layers if l.name == "Req"]) == 1
+    assert {"GeoTIFF: Req 1-1", "GeoTIFF: Req 1-2"} <= set(order()), order()
+
+    # Vector imports are found and their eye hides the collection.
+    root = bpy.data.collections.get("Geo Wireframes") or bpy.data.collections.new("Geo Wireframes")
+    if root.name not in scene.collection.children:
+        scene.collection.children.link(root)
+    coll = bpy.data.collections.new("Layer Test Vectors")
+    root.children.link(coll)
+    coll.objects.link(bpy.data.objects.new("LayerTestEmpty", bpy.data.meshes.new("LayerTestMesh")))
+    layers.sync(scene)
+    entry = next(l for l in scene.geo_layers if l.kind == "COLLECTION" and l.collection is coll)
+    entry.shown = False
+    assert coll.hide_viewport and coll.hide_render
+    entry.shown = True
+    # Removing it from the list keeps it off after the next sync.
+    scene.geo_layers_index = list(scene.geo_layers).index(entry)
+    assert bpy.ops.geo.layer_remove() == {"FINISHED"}
+    layers.sync(scene)
+    assert not any(l.collection is coll for l in scene.geo_layers)
+
+    # A legacy per-material chain goes under the stack, not around it.
+    legacy = geo_raster.build_layer_group(bpy.data.images["LayerA"])
+    assert geo_raster.add_layer_to_material(material, legacy)
+    bsdf = geo_raster._principled(material)
+    assert layers.is_stack_node(bsdf.inputs["Base Color"].links[0].from_node), "stack isn't on top"
+    chain, _, _ = geo_raster.layer_chain(material)
+    assert [n.node_tree for n in chain] == [legacy], chain
+
+    # Rebuilding the globe material (Apply Blue Marble) keeps the layers.
+    cw = sys.modules[PKG + ".country_wireframes"]
+    png = os.path.join(tempfile.mkdtemp(), "bm.png")
+    img = bpy.data.images.new("bm", 4, 2)
+    img.filepath_raw = png
+    img.file_format = "PNG"
+    img.save()
+    cw._apply_texture_to_reference_globe(bpy.context, scene.country_wireframe_settings, png)
+    assert layers.stack_node(globe.data.materials[0]) is not None, "stack lost on a new globe material"
+    return (f"{len(scene.geo_layers)} layers; order, visibility, opacity, patches, vector "
+            "discovery, legacy chain and globe rebuild all right")
 
 
 def fill_extent_segments():
@@ -293,8 +408,7 @@ def area_imagery():
             o.select_set(False)
         obj.select_set(True)
         assert bpy.ops.object.fetch_area_imagery(target="LAYER") == {"FINISHED"}
-        names = [n.node_tree.name for m in obj.data.materials for n in m.node_tree.nodes
-                 if n.bl_idname == "ShaderNodeGroup" and n.node_tree.name.startswith("GeoTIFF: BlueMarble")]
+        names = [n for n in _stack_layer_names(obj) if n.startswith("GeoTIFF: BlueMarble")]
         assert names, "Blue Marble layer not on the selected object"
     finally:
         tiles._http_get, tiles.online_access, tiles.cache_dir = real_get, real_online, real_cache
@@ -557,6 +671,7 @@ check("constant-mass emission generator", emission_generator)
 check("pair-names node group (nodebpy)", pair_names_node_group)
 check("globe/flat node groups", globe_flat_node_groups)
 check("GeoTIFF layer", geotiff_layer)
+check("Layers list", layers_list)
 check("Fill Polygons, GeoTIFF extent, Globe Segments", fill_extent_segments)
 check("Area Imagery (fake tiles)", area_imagery)
 check("Area Imagery patches (fake tiles)", area_imagery_patches)

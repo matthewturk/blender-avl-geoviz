@@ -56,17 +56,35 @@ Rarely changed options are in collapsed sub-panels.
   - **OpenStreetMap**: imports the Area & Features selection as
     one wireframe or curve object per feature, carrying its OSM tags. A
     raw Overpass query can be used instead under Advanced Query.
+  - **Layers** (top of the AVL GIS tab): one list of everything on the
+    map, like a globe viewer's layer panel, whatever is selected.
+    - Raster layers (GeoTIFFs and Area Imagery) are draped by
+      longitude/latitude on the *layer surfaces*: the reference globe, plus
+      any objects you add with **Add Selected** (Fill Polygons outlines,
+      for example). Each raster has an eye toggle and an opacity slider,
+      and list order is draw order, top first. A request split into
+      patches is one layer. The list's **+** adds a GeoTIFF.
+    - Vector layers are found automatically: country and continent sets,
+      GeoJSON and OSM imports (archived ones too), GPX files, Flat GIS
+      imports, and GeoTIFFs or imagery made as objects. Their eye hides the
+      collection or object in the viewport and in renders. **Add Active
+      Collection** lists any other collection; **-** takes one off the list
+      without deleting it.
+    - **Zoom to Layer** turns the view to face the layer.
+    - Every raster shown is one shader, the `Geo Layers` group, in front of
+      each surface's Base Color. EEVEE may fail to compile it with many
+      image textures; the panel warns above 16. Cycles has no such limit.
   - **Imagery**: Blue Marble or a raster file on the globe. **Globe
     Segments** (256 by default) sets how finely the reference globe is
     built; changing it rebuilds an existing globe in place.
     - **Area Imagery**: fetches imagery for the Area & Features box from
       public-domain or NASA sources and places it as a new object covering
-      the box or as a layer on the selected objects (the globe if none).
+      the box or, by default, as one layer in the Layers list.
       Pick a source and a resolution in metres per pixel; the panel shows
       the level it will use, the tile count and the image size before
       anything downloads. Requests larger than **Patch Size** (4096 px a
       side by default) are split into a grid of patches, each its own
-      object (kept together in one collection) or layer; patches overlap
+      object (kept together in one collection) or part of the one layer; patches overlap
       slightly so no seams show. Limits: 1000 tiles, 256 megapixels and 64
       patches per request; above 200 tiles it asks first. Fetches run in
       the background with progress in the status bar: press Esc or
@@ -76,23 +94,23 @@ Rarely changed options are in collapsed sub-panels.
       2000 composite (global, 30 m), daily HLS Sentinel-2 and Landsat
       (global, 30 m; pick a date with a clear pass), daily VIIRS and MODIS
       (250 m) and Blue Marble Next Generation (500 m). The source's credit
-      is stored on the image and shown in the GeoTIFF Layers list. Tiles are
+      is stored on the image and shown in the Layers list. Tiles are
       cached in the extension's user folder; fetching the same request again
       updates what it made. Needs Allow Online Access.
-    - **GeoTIFF Layers**: **Add GeoTIFF Layer** drapes a GeoTIFF over
-      the selected objects (the reference globe if nothing is selected),
-      on the globe or a flat map, by longitude/latitude. No UVs are
+    - **GeoTIFF Layers**: **Add GeoTIFF Layer** adds a GeoTIFF to the
+      Layers list, draped over the layer surfaces (selected objects become
+      surfaces too), on the globe or a flat map, by longitude/latitude. No UVs are
       needed. The GeoTIFF must be north-up and in longitude/latitude.
       Reproject other files first, e.g. `gdalwarp -t_srs EPSG:4326 in.tif
       out.tif`, or turn on **Reproject to Lon/Lat** in the file browser's
       options to warp them to EPSG:4326 in memory (fine for typical
       projected rasters; do datum shifts and antimeridian or polar data
       outside Blender).
-      - Each file becomes a `GeoTIFF: <name>` layer in front of the
-        material's Base Color. Layers stack, and show what's below outside
-        the raster and at nodata. The panel lists the active object's
-        layers (or the globe's) with visibility, opacity, order, remove,
-        and the value range of single-band files.
+      - Each file becomes a `GeoTIFF: <name>` layer group. Layers stack,
+        and show what's below outside the raster and at nodata. The Layers
+        panel shows the value range of a selected single-band layer. Files
+        made before the Layers list keep their layers in each material;
+        the GeoTIFF Layers panel still lists and edits those.
       - Three-band files are used as color; single-band files keep their
         raw values (the layer's Value output) and are colored with an
         editable color ramp.

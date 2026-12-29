@@ -10,6 +10,7 @@ from . import (
     country_wireframes,
     globe_flat_nodes,
     geo_raster,
+    geo_layers,
     area_imagery,
     flat_gis_importer,
     gpx_import,
@@ -18,7 +19,8 @@ from . import (
     country_pair_batch_emitter,
 )
 
-# Registration order: osm_area before the two importers that use its
+# Registration order: geo_raster before geo_layers, which uses its groups;
+# osm_area before the two importers that use its
 # settings; country_wireframes before gpx_import, whose panel is a child of
 # one of its panels; data_visualization_menu before the two generators,
 # which add their entries to its Add-menu category.
@@ -29,6 +31,7 @@ _MODULES = (
     country_wireframes,
     globe_flat_nodes,
     geo_raster,
+    geo_layers,
     area_imagery,
     flat_gis_importer,
     gpx_import,

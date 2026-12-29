@@ -2243,6 +2243,10 @@ def _apply_texture_to_reference_globe(
     else:
         globe.data.materials.append(material)
 
+    # The material was rebuilt from scratch: put the Layers stack back.
+    from . import geo_layers
+
+    geo_layers.reattach_if_needed(material, context.scene)
     return globe
 
 

@@ -115,6 +115,8 @@ class FetchRun:
         self.made, self.empty, self.missing, self.problems = [], 0, 0, False
         self.message = None
         self.collection = None
+        # The Layers list entry that collects this request's patches.
+        self.layer_uid = None
 
     # -- worker side: no bpy -------------------------------------------------
 
@@ -191,12 +193,15 @@ class FetchRun:
             obj["geo_attribution"] = source.attribution
             if self.split.count > 1:
                 self.collection = _patch_collection(obj, self.base)
+                self.collection["geo_layer"] = True  # one Layers entry for all patches
             self.made.append(obj.name)
         else:
             targets = [o for o in map(bpy.data.objects.get, self.target_names) if o is not None]
             if not targets:
                 raise RuntimeError("the objects to add layers to are gone")
-            image, self.message, issues = geo_raster.drape_raster(context, name, path, raster, targets)
+            image, self.message, issues, entry = geo_raster.drape_raster(
+                context, name, path, raster, targets, layer_uid=self.layer_uid, layer_name=self.base)
+            self.layer_uid = entry.uid
             self.problems |= issues
             self.made.append(image.name)
         image["geo_attribution"] = source.attribution
@@ -226,7 +231,7 @@ class FetchRun:
         message, problems = self.message, self.problems
         if split.count > 1 and self.made:
             kind = ("objects in collection " + self.collection.name
-                    if self.target == "OBJECT" else "layers")
+                    if self.target == "OBJECT" else "one layer")
             message = (f"Made {len(self.made)} of {split.count} patches ({split.nx}x{split.ny}, "
                        f"{split.whole.size[0]}x{split.whole.size[1]} px in all) as {kind}")
         if self.empty:
@@ -273,11 +278,12 @@ class OBJECT_OT_fetch_area_imagery(bpy.types.Operator):
     target: bpy.props.EnumProperty(
         name="Target",
         items=[
+            ("LAYER", "Layer",
+             "Add the imagery to the Layers list as one layer, draped over the globe and the "
+             "other layer surfaces (and the selected objects)"),
             ("OBJECT", "New Object", "Make objects covering the area with the imagery as their layer"),
-            ("LAYER", "Layer on Selected",
-             "Add the imagery as layers on the selected objects (the reference globe if none)"),
         ],
-        default="OBJECT",
+        default="LAYER",
     )
     background: bpy.props.BoolProperty(
         name="In Background",
@@ -464,9 +470,9 @@ class VIEW3D_PT_area_imagery(_AVLGISPanel, bpy.types.Panel):
         col = layout.column(align=True)
         col.enabled = problem is None
         col.scale_y = 1.3
-        col.operator("object.fetch_area_imagery", text="Fetch as Object", icon="MESH_GRID").target = "OBJECT"
-        col.operator("object.fetch_area_imagery", text="Fetch as Layer on Selected",
+        col.operator("object.fetch_area_imagery", text="Fetch as Layer",
                      icon="IMAGE_RGB_ALPHA").target = "LAYER"
+        col.operator("object.fetch_area_imagery", text="Fetch as Object", icon="MESH_GRID").target = "OBJECT"
 
 
 CLASSES = (
