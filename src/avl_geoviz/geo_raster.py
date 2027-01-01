@@ -14,9 +14,12 @@ the objects:
 * Geo Raster UV (shader group) turns lon/lat and a raster's bounds into a
   UV plus an inside-the-raster mask.
 * Each GeoTIFF becomes a "GeoTIFF: <name>" layer group (Color in -> Color
-  out) inserted in front of the Base Color of the objects' materials, so
-  several rasters stack and areas outside a raster or under its nodata show
-  what's below.
+  out), so several rasters stack and areas outside a raster or under its
+  nodata show what's below. Draped rasters go in the scene's Layers list
+  (geo_layers), which chains them in one stack group shared by every
+  surface; GeoTIFFs made "as Object" carry their layer in their own
+  material. Older files may still have per-material chains, which the
+  GeoTIFF Layers panel shows and edits.
 """
 
 import os
@@ -530,6 +533,19 @@ def is_layer_node(node):
     )
 
 
+def _anchor(material):
+    """The socket a material's own GeoTIFF layer chain feeds: the scene
+    Layers stack's Color input when the stack is in front of the Base Color
+    (see geo_layers), otherwise the Base Color itself."""
+    base = _principled(material).inputs["Base Color"]
+    if base.is_linked:
+        node = base.links[0].from_node
+        if node.bl_idname == "ShaderNodeGroup" and node.node_tree is not None \
+                and node.node_tree.get("avl_geoviz_layer_stack", False):
+            return node.inputs["Color"]
+    return base
+
+
 def layer_chain(material):
     """The material's GeoTIFF layers feeding its Principled BSDF's Base
     Color, top (nearest the BSDF) first, plus what's below the bottom one:
@@ -539,7 +555,7 @@ def layer_chain(material):
     bsdf = _principled(material)
     if bsdf is None:
         return None
-    base = bsdf.inputs["Base Color"]
+    base = _anchor(material)
     layers = []
     socket = base.links[0].from_socket if base.is_linked else None
     below_color = tuple(base.default_value)
@@ -555,8 +571,7 @@ def layer_chain(material):
 def _relink(material, layers, below_socket, below_color):
     """Chain *layers* (top first) between below_socket/below_color and the
     Principled BSDF's Base Color, and lay them out in a column."""
-    bsdf = _principled(material)
-    base = bsdf.inputs["Base Color"]
+    base = _anchor(material)
     links = material.node_tree.links
     for socket in [base] + [n.inputs["Color"] for n in layers]:
         for link in list(socket.links):
@@ -568,7 +583,7 @@ def _relink(material, layers, below_socket, below_color):
         else:
             links.new(previous, node.inputs["Color"])
         previous = node.outputs["Color"]
-        node.location = (bsdf.location.x - 300, bsdf.location.y + 220 * index)
+        node.location = (base.node.location.x - 300, base.node.location.y + 220 * index)
     if previous is None:
         base.default_value = below_color
     else:
@@ -610,32 +625,6 @@ def remove_layer(material, node):
     _relink(material, layers, below_socket, below_color)
 
 
-def apply_layer(objects, layer_group):
-    """Add the layer to each object's materials, giving objects with no
-    material the shared GeoTIFF Layers material. Returns (done, skipped)
-    object counts; objects whose materials have no Principled BSDF are
-    skipped."""
-    done = skipped = 0
-    for obj in objects:
-        data = obj.data
-        if data is None or not hasattr(data, "materials"):
-            skipped += 1
-            continue
-        materials = [m for m in data.materials if m is not None]
-        if not materials:
-            material = _shared_material()
-            if data.materials:
-                data.materials[0] = material
-            else:
-                data.materials.append(material)
-            materials = [material]
-        if any([add_layer_to_material(m, layer_group) for m in materials]):
-            done += 1
-        else:
-            skipped += 1
-    return done, skipped
-
-
 # ---------------------------------------------------------------------------
 #  Operator
 # ---------------------------------------------------------------------------
@@ -667,8 +656,9 @@ class OBJECT_OT_add_geotiff_layer(bpy.types.Operator, ImportHelper):
     bl_idname = "object.add_geotiff_layer"
     bl_label = "Add GeoTIFF Layer"
     bl_description = (
-        "Drape a longitude/latitude GeoTIFF over the selected objects (the "
-        "reference globe if none are selected) as a material layer"
+        "Add a longitude/latitude GeoTIFF to the Layers list, draped over the "
+        "globe and the other layer surfaces (and the selected objects, which "
+        "become layer surfaces)"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -704,27 +694,28 @@ class OBJECT_OT_add_geotiff_layer(bpy.types.Operator, ImportHelper):
             return {"CANCELLED"}
 
         name = os.path.splitext(os.path.basename(self.filepath))[0]
-        _image, message, problems = drape_raster(context, name, self.filepath, raster, targets)
+        _image, message, problems, _entry = drape_raster(context, name, self.filepath, raster, targets)
         self.report({"WARNING"} if problems else {"INFO"}, message)
         return {"FINISHED"}
 
 
-def drape_raster(context, name, path, raster, targets):
-    """Add *raster* (from read_geotiff) as a layer on *targets*. Returns the
-    image, a report message and whether it names problems."""
+def drape_raster(context, name, path, raster, targets, layer_uid=None, layer_name=None):
+    """Add *raster* (from read_geotiff) to the scene's Layers list, shown on
+    *targets* and on every other layer surface. With *layer_uid*, add it to
+    that list entry (the patches of one imagery request) instead of making a
+    new one. Returns the image, a report message, whether it names problems,
+    and the list entry."""
+    from . import geo_layers
+
     image = _image_from_raster(name, path, raster)
-    layer = build_layer_group(image)
-    done, skipped = apply_layer(targets, layer)
-
-    from .globe_flat_nodes import sync_fill_material
-
-    for obj in targets:
-        sync_fill_material(obj)
+    group = build_layer_group(image)
+    entry = geo_layers.add_raster(context.scene, group, layer_name or name, uid=layer_uid)
+    done, skipped = geo_layers.add_surfaces(targets, context.scene)
     no_faces, no_material = _faces_problems(context, targets)
     unmapped = sum(1 for o in targets if "geo_lonlat_flat" not in o)
     w, h = raster["size"]
     kind = "data" if raster["is_data"] else "color"
-    message = f"Added {image.name} ({w}x{h} {kind}) to {done} object(s)"
+    message = f"Added layer {entry.name} ({w}x{h} {kind}), shown on {done} object(s)"
     if raster["reprojected_from"]:
         message += f", reprojected from {raster['reprojected_from']}"
     if skipped:
@@ -744,7 +735,7 @@ def drape_raster(context, name, path, raster, targets):
             f"; {len(no_material)} object(s) have faces with no material, e.g. "
             "made by Fill Curve; use Fill Polygons or add a Set Material node"
         )
-    return image, message, bool(skipped or unmapped or no_faces or no_material)
+    return image, message, bool(skipped or unmapped or no_faces or no_material), entry
 
 
 def default_targets(context):
@@ -985,9 +976,9 @@ class VIEW3D_PT_geotiff_layers(_AVLGISPanel, bpy.types.Panel):
         chains = [(m, layer_chain(m)) for m in materials]
         chains = [(m, c[0]) for m, c in chains if c and c[0]]
         if not chains:
-            layout.label(text="No layers on the active object or the globe")
+            layout.label(text="Rasters are in the Layers panel")
             return
-        layout.label(text=f"On {obj.name}, top first:", icon="OBJECT_DATA")
+        layout.label(text=f"Per-object layers on {obj.name}, top first:", icon="OBJECT_DATA")
         for material, layers in chains:
             box = layout.box()
             if len(chains) > 1:
