@@ -99,6 +99,12 @@ Rarely changed options are in collapsed sub-panels.
   - **Imagery**: Blue Marble or a raster file on the globe. **Globe
     Segments** (256 by default) sets how finely the reference globe is
     built; changing it rebuilds an existing globe in place.
+    - Both leave hand work alone. The imagery lives in its own
+      `Geo Blue Marble` node group (outputs Color and Clouds), and applying
+      it again only rebuilds that group, not the globe material around it.
+      A globe material from an older version is converted once. Globe
+      Segments writes the new sphere into the same mesh, so the mesh, its
+      materials and custom properties are kept.
     - **Area Imagery**: fetches imagery for the Area & Features box from
       public-domain or NASA sources and places it as a new object covering
       the box or, by default, as one layer in the Layers list.
@@ -170,6 +176,26 @@ Rarely changed options are in collapsed sub-panels.
     faces need to follow the curve of the globe.
   - **GPX Import**: GPS tracks, routes and waypoints. Re-importing a file
     updates its objects in place.
+- **Look Dev Hooks**: GeoViz doesn't make atmospheres, clouds or night
+  lights; those are hand-made. It publishes what a hand-made setup needs to
+  stay in step with the data:
+  - Scene values (world space), updated every second: `geo_globe_radius`,
+    `geo_globe_center`, `geo_units_per_meter` (true scale),
+    `geo_exaggeration` and `geo_relief_scale` (as height layers are drawn).
+    Drivers read them as `scene["geo_globe_radius"]`; shaders with an
+    Attribute node of type View Layer.
+  - **Add Globe Anchor**: an empty at the globe's center, scaled to its
+    radius and following the globe. Parent an atmosphere shell or cloud
+    layer to it: a child sphere of radius 1.02 stays 2% above the surface
+    whatever the globe's size.
+  - **Add Geo Sun**: a Sun light pointed from a date and time (UTC), over
+    the subsolar point on the globe, or from the sky position at a chosen
+    latitude/longitude on flat maps. Its rotation is driven by
+    simple-expression drivers (no Python), so keyframing the time animates
+    it in renders and on farms. `geo_sun_direction`, the unit vector toward
+    the sun, is driven on the scene's World (read it with the same View
+    Layer Attribute node, e.g. for day/night blending, or as
+    `scene.world["geo_sun_direction"]`).
 - **Local Flat Map**: builds a metric scene of the area, centered on it:
   extruded buildings, roads with widths and point markers from the
   selected features (other kinds of features in the preset are skipped),
@@ -198,6 +224,22 @@ settings. The OSM area, preset and request limits are now shared by both
 importers; a file saved with them in the old per-importer settings has them
 copied into the shared ones when it's opened. The two copies can't be active at once; the extension
 refuses to enable while the startup modules are loaded.
+
+## Example scene
+
+`examples/lookdev_example.py` builds a look-dev example (about 30 MB,
+with every image packed; not kept in git):
+
+```
+blender --background --python examples/lookdev_example.py -- [OUT.blend] [--height DEM.tif]
+```
+
+It downloads NASA Blue Marble (via GIBS) and elevation from the AWS Terrain
+Tiles, drapes the elevation as a Height layer at 30x with Geo Displace,
+adds the Globe Anchor with a hand-made example atmosphere shell, and keys
+the Geo Sun over a day so the terminator crosses the Himalaya. The file's
+README text block explains which parts are GeoViz and which are hand-made.
+Pass your own elevation with `--height`.
 
 ## Building
 
