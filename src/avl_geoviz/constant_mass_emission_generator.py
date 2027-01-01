@@ -407,9 +407,21 @@ def _deferred_recompute(name):
     always happens on its own timer tick, never mid-depsgraph-evaluation.
     """
     obj = bpy.data.objects.get(name)
-    if obj is None or not obj.cmet_settings.is_cmet_generator:
+    settings = getattr(obj, "cmet_settings", None) if obj is not None else None
+    if settings is None or not settings.is_cmet_generator:
         return None
     _safe_recompute(obj, bpy.context.evaluated_depsgraph_get())
+    return None
+
+
+_PENDING_REBUILDS = set()
+
+
+def _flush_deferred_recomputes():
+    """The one timer callback _recompute_or_defer schedules. A named module
+    function (not a lambda) so unregister() can cancel it if it's pending."""
+    while _PENDING_REBUILDS:
+        _deferred_recompute(_PENDING_REBUILDS.pop())
     return None
 
 
@@ -420,8 +432,9 @@ def _recompute_or_defer(obj, depsgraph):
     before (data-block/attribute writes only in that case, no Object
     add/remove)."""
     if _needs_result_type_rebuild(obj):
-        name = obj.name
-        bpy.app.timers.register(lambda: _deferred_recompute(name), first_interval=0.0)
+        _PENDING_REBUILDS.add(obj.name)
+        if not bpy.app.timers.is_registered(_flush_deferred_recomputes):
+            bpy.app.timers.register(_flush_deferred_recomputes, first_interval=0.0)
         return
     _safe_recompute(obj, depsgraph)
 
@@ -830,6 +843,11 @@ def unregister():
         bpy.app.handlers.load_post.remove(_rebuild_tracked_registry)
     if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update)
+    if bpy.app.timers.is_registered(_flush_deferred_recomputes):
+        bpy.app.timers.unregister(_flush_deferred_recomputes)
+    if bpy.app.timers.is_registered(_rebuild_tracked_registry):
+        bpy.app.timers.unregister(_rebuild_tracked_registry)
+    _PENDING_REBUILDS.clear()
     dv_menu.remove_entry(OBJECT_OT_cmet_add.bl_idname)
 
     del bpy.types.Object.cmet_settings
