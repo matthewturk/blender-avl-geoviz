@@ -658,6 +658,70 @@ def area_imagery_network():
     return f"USGS covers UIUC, not Paris; Landsat 2000 over Paris {mosaic.rgba.shape[1]}x{mosaic.rgba.shape[0]}"
 
 
+def height_layers():
+    """A DEM used as Height: bump in the material, Geo Displace raising the
+    globe at true scale times Exaggeration, the field following opacity
+    and visibility, and the surface modifier operators."""
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_bounds
+
+    layers = sys.modules[PKG + ".geo_layers"]
+    height = sys.modules[PKG + ".geo_height"]
+    geo_raster = sys.modules[PKG + ".geo_raster"]
+    scene = bpy.context.scene
+    globe = bpy.data.objects["GeoReferenceGlobe"]
+    for layer in scene.geo_layers:  # earlier checks' layers
+        if layer.kind == "RASTER":
+            layer.shown = False
+
+    fd, path = tempfile.mkstemp(suffix=".tif")
+    os.close(fd)
+    with rasterio.open(path, "w", driver="GTiff", width=8, height=8, count=1, dtype="float32",
+                       crs="EPSG:4326", transform=from_bounds(-50, -10, -30, 10, 8, 8)) as dst:
+        dst.write(np.full((1, 8, 8), 2000.0, np.float32))
+    _, _, _, entry = geo_raster.drape_raster(bpy.context, "SmokeDEM", path, geo_raster.read_geotiff(path),
+                                             [globe], role="HEIGHT")
+    uid = entry.uid
+    material = globe.data.materials[0]
+    bump = material.node_tree.nodes.get(layers.BUMP_NODE_NAME)
+    assert bump is not None and bump.inputs["Height"].is_linked, "no bump from the stack's Height"
+
+    scene.geo_height_settings.exaggeration = 100.0
+    with bpy.context.temp_override(active_object=globe, object=globe):
+        assert bpy.ops.geo.surface_modifier_add(kind="GEO_DISPLACE") == {"FINISHED"}
+    radius = scene.geo_coord_settings.globe_radius
+    lift = 2000.0 * 100.0 * radius / height.EARTH_RADIUS_M
+
+    def radius_at(lon):
+        import math
+
+        mesh = globe.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+        target = (math.cos(math.radians(lon)), math.sin(math.radians(lon)), 0.0)
+        best = max(mesh.vertices, key=lambda v: v.co.normalized().dot(target))
+        value = best.co.length
+        globe.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh_clear()
+        return value
+
+    assert abs(radius_at(-40) - (radius + lift)) < 1e-3, radius_at(-40)
+    assert abs(radius_at(40) - radius) < 1e-4, radius_at(40)
+    layers.find_layer(scene, uid).opacity = 0.5
+    assert abs(radius_at(-40) - (radius + lift / 2)) < 1e-3, radius_at(-40)
+    layers.find_layer(scene, uid).shown = False
+    assert abs(radius_at(-40) - radius) < 1e-4, radius_at(-40)
+    layers.find_layer(scene, uid).shown = True
+    layers.find_layer(scene, uid).opacity = 1.0
+
+    with bpy.context.temp_override(active_object=globe, object=globe):
+        assert bpy.ops.geo.surface_modifier_add(kind="SMOOTH") == {"FINISHED"}
+        assert bpy.ops.geo.surface_modifier_move(modifier="Smooth", direction="UP") == {"FINISHED"}
+        assert globe.modifiers[0].name == "Smooth", [m.name for m in globe.modifiers]
+        assert bpy.ops.geo.surface_modifier_remove(modifier="Smooth") == {"FINISHED"}
+        assert bpy.ops.geo.surface_modifier_remove(modifier="Geo Displace") == {"FINISHED"}
+    assert not globe.modifiers, [m.name for m in globe.modifiers]
+    return f"globe raised {lift:.3f} units over the DEM at 100x; opacity, hiding and modifier ops right"
+
+
 def natural_earth():
     assert bpy.ops.object.refresh_geo_country_list() == {"FINISHED"}
     return f"{len(bpy.context.scene.country_wireframe_settings.country_items)} countries"
@@ -672,6 +736,7 @@ check("pair-names node group (nodebpy)", pair_names_node_group)
 check("globe/flat node groups", globe_flat_node_groups)
 check("GeoTIFF layer", geotiff_layer)
 check("Layers list", layers_list)
+check("Height layers and surface modifiers", height_layers)
 check("Fill Polygons, GeoTIFF extent, Globe Segments", fill_extent_segments)
 check("Area Imagery (fake tiles)", area_imagery)
 check("Area Imagery patches (fake tiles)", area_imagery_patches)

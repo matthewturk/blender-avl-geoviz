@@ -74,6 +74,28 @@ Rarely changed options are in collapsed sub-panels.
     - Every raster shown is one shader, the `Geo Layers` group, in front of
       each surface's Base Color. EEVEE may fail to compile it with many
       image textures; the panel warns above 16. Cycles has no such limit.
+    - Each raster is used as **Color** or **Height** (in its details below
+      the list, or **Use As** when adding a GeoTIFF). Color layers have
+      Brightness, Contrast and Saturation, applied to that raster only.
+      Height layers take **Meters per Value** (1 for a DEM in meters, the
+      full range for a 0-1 heightmap) and an **Offset**, and can also show
+      their colors or contour lines. Height layers stack like color ones:
+      the top one wins where it has data, blended by its opacity. Their
+      8-bit images are read as data (Non-Color).
+    - **Height**: one **Exaggeration** for all height layers (1 is true
+      scale: elevation relative to the globe's radius as 6,371 km, or the
+      flat map's own meters per degree), **Bump** strength and **Clamp at
+      Sea Level**. Height always shades as bump, so relief shows in EEVEE
+      and the viewport with no geometry change.
+    - **Surface Modifiers**: the modifier stack of the layer surfaces, all
+      at once (**All Surfaces**) or the active one: add, reorder, toggle
+      and remove Height Displacement, Subdivision, Smooth, Displace or any
+      Geometry Nodes modifier group. **Height Displacement** (the
+      `Geo Displace` group) raises the mesh by the height layers, radially
+      on the globe and along Z on flat maps; its **Detail** subdivides
+      first and keeps the globe round. On a displaced surface the bump
+      only adds detail finer than the mesh, so relief isn't shaded twice.
+      Edit settings on the active surface, then **Copy to All Surfaces**.
   - **Imagery**: Blue Marble or a raster file on the globe. **Globe
     Segments** (256 by default) sets how finely the reference globe is
     built; changing it rebuilds an existing globe in place.
