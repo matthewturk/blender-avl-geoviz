@@ -20,7 +20,7 @@ What it shows, and what's a GeoViz tool versus hand-made:
   warmer twilight band. Replace it with your own.
 
 Data, downloaded when the script runs: Blue Marble from NASA GIBS (the
-same image Apply Blue Marble fetches from NASA's eoimages server), and
+same image Apply Blue Marble fetches from NASA), and
 elevation in meters from the AWS Terrain Tiles (Terrarium) at zoom 4,
 turned from Web Mercator into a lon/lat GeoTIFF (beyond 85 degrees the
 last row is repeated). Pass your own elevation with --height: a lon/lat

@@ -25,23 +25,30 @@ from .geo_coord import (
     store_lonlat_attributes,
 )
 
-# NASA Visible Earth "Blue Marble Next Generation" (Dec. 2004), cloud-free.
-# The imagerecords folder number below was verified live (curl) - NASA
-# reorganized their directory numbering at some point, and the folder this
-# constant used to point at (74000/74117) now 404s; 73000/73909 serves the
-# exact same image. Two resolutions are confirmed to exist at this record:
-# 5400x2700 (~2.6 MB) and 21600x10800 (~30 MB, ~700 MB uncompressed in
-# VRAM) - no in-between sizes are published for this specific image.
-_BLUE_MARBLE_STANDARD_URL = (
-    "https://eoimages.gsfc.nasa.gov/images/imagerecords/73000/"
-    "73909/world.topo.bathy.200412.3x5400x2700.jpg"
+# NASA "Blue Marble Next Generation" (Dec. 2004, topography + bathymetry),
+# cloud-free. NASA retired eoimages.gsfc.nasa.gov (Visible Earth record
+# 73909) and now serves the same files from assets.science.nasa.gov; both
+# sizes below were verified live there on 2027-01-01 with the same byte
+# counts as before: 5400x2700 (~2.6 MB) and 21600x10800 (~30 MB, ~700 MB
+# uncompressed in VRAM). No in-between sizes are published.
+_BLUE_MARBLE_BASE = (
+    "https://assets.science.nasa.gov/content/dam/science/esd/eo/images/bmng/"
+    "bmng-topography-bathymetry/december/"
 )
-_BLUE_MARBLE_FULL_RES_URL = (
-    "https://eoimages.gsfc.nasa.gov/images/imagerecords/73000/"
-    "73909/world.topo.bathy.200412.3x21600x10800.jpg"
-)
-_LEGACY_BLUE_MARBLE_URL = _BLUE_MARBLE_STANDARD_URL
+_BLUE_MARBLE_STANDARD_URL = _BLUE_MARBLE_BASE + "world.topo.bathy.200412.3x5400x2700.jpg"
+_BLUE_MARBLE_FULL_RES_URL = _BLUE_MARBLE_BASE + "world.topo.bathy.200412.3x21600x10800.jpg"
 
+_OLD_BLUE_MARBLE_BASE = "https://eoimages.gsfc.nasa.gov/images/imagerecords/73000/73909/"
+# The old standard URL was once this field's stored default; a scene that
+# still has it gets the bundled fallback texture, as before.
+_LEGACY_BLUE_MARBLE_URL = _OLD_BLUE_MARBLE_BASE + "world.topo.bathy.200412.3x5400x2700.jpg"
+# Old-host URLs typed into a Custom URL field, moved to the new host.
+_MOVED_BLUE_MARBLE_URLS = {
+    _OLD_BLUE_MARBLE_BASE + "world.topo.bathy.200412.3x21600x10800.jpg": _BLUE_MARBLE_FULL_RES_URL,
+}
+
+# Unreachable since NASA retired eoimages (checked 2027-01-01) and not yet
+# found on the new host: Apply Blue Marble skips clouds with a warning.
 # NASA's companion cloud-layer texture (same Blue Marble collection):
 # black = clear sky, white = cloud - used as a mix factor, not an alpha
 # channel (the file has no transparency). Only a 2048x1024 size is
@@ -353,6 +360,7 @@ def _ensure_blue_marble_fallback_texture():
 
 def _resolve_blue_marble_url(raw_url):
     url = str(raw_url).strip()
+    url = _MOVED_BLUE_MARBLE_URLS.get(url, url)
     if not url or url == _LEGACY_BLUE_MARBLE_URL or url == _blue_marble_fallback_url():
         return _file_url_from_path(_ensure_blue_marble_fallback_texture())
     return url
@@ -3392,11 +3400,16 @@ class OBJECT_OT_apply_blue_marble_texture(bpy.types.Operator):
             temp_path = _download_url_to_temp_file(url, timeout_seconds=timeout, max_bytes=max_bytes)
 
             clouds_path = None
+            clouds_warning = ""
             if settings.imagery_use_clouds:
                 clouds_url = str(settings.imagery_clouds_url).strip() or _BLUE_MARBLE_CLOUDS_URL
-                clouds_path = _download_url_to_temp_file(
-                    clouds_url, timeout_seconds=timeout, max_bytes=max_bytes
-                )
+                try:
+                    clouds_path = _download_url_to_temp_file(
+                        clouds_url, timeout_seconds=timeout, max_bytes=max_bytes
+                    )
+                except Exception as exc:
+                    # Clouds are decoration: apply the Earth image anyway.
+                    clouds_warning = f"Cloud layer skipped ({exc})."
 
             globe = _apply_texture_to_reference_globe(
                 context,
@@ -3411,7 +3424,11 @@ class OBJECT_OT_apply_blue_marble_texture(bpy.types.Operator):
             return {"CANCELLED"}
 
         cloud_note = " with cloud layer" if clouds_path else ""
-        self.report({"INFO"}, f"Blue Marble texture{cloud_note} applied to '{globe.name}'.")
+        message = f"Blue Marble texture{cloud_note} applied to '{globe.name}'."
+        if clouds_warning:
+            self.report({"WARNING"}, f"{message} {clouds_warning}")
+        else:
+            self.report({"INFO"}, message)
         return {"FINISHED"}
 
 
