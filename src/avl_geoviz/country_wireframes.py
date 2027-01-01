@@ -1941,6 +1941,7 @@ def _create_reference_globe(collection, radius, resolution, globe_root=None):
     obj = bpy.data.objects.new("GeoReferenceGlobe", mesh)
     obj.display_type = "SOLID"
     obj["geo_kind"] = "reference_globe"
+    obj["geo_radius"] = radius
     obj["geo_name"] = "reference_globe"
     obj["geo_continent"] = ""
     obj["geo_iso2"] = ""
@@ -1990,19 +1991,29 @@ def _rebuild_reference_globe(settings, context):
     globe = _find_reference_globe_object()
     if globe is None or globe.type != "MESH":
         return
+    import bmesh
+
     coord_settings = context.scene.geo_coord_settings
-    old = globe.data
-    mesh = _build_sphere_mesh(
-        "GeoReferenceGlobeMesh", coord_settings.globe_radius,
-        max(8, settings.globe_segments), add_surface=True,
+    radius = coord_settings.globe_radius
+    globe["geo_radius"] = radius
+    # Write the new sphere into the globe's own mesh rather than swapping
+    # in a new one, so the mesh datablock, its materials, custom properties
+    # and anything else pointing at it are kept. (Per-vertex data can't
+    # survive a change of topology.)
+    fresh = _build_sphere_mesh(
+        "GeoReferenceGlobeMesh.tmp", radius, max(8, settings.globe_segments), add_surface=True,
     )
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(fresh)
+        bm.to_mesh(globe.data)
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(fresh)
+    mesh = globe.data
     store_lonlat_attributes(mesh, lonlat_mapping_props(None))
     mesh.polygons.foreach_set("use_smooth", [True] * len(mesh.polygons))
-    for material in old.materials:
-        mesh.materials.append(material)
-    globe.data = mesh
-    if old.users == 0:
-        bpy.data.meshes.remove(old)
+    mesh.update()
 
 
 def _normalize_image_array(array):
@@ -2103,67 +2114,60 @@ def _socket_by_name_and_type(sockets, name, socket_type):
     return None
 
 
-def _ensure_texture_material(
-    context,
-    material_name,
-    image_path,
-    clouds_image_path=None,
-    animate_clouds=False,
-    cloud_rotation_period_frames=500.0,
-):
-    image = bpy.data.images.load(image_path, check_existing=True)
-    material = bpy.data.materials.get(material_name)
-    if material is None:
-        material = bpy.data.materials.new(material_name)
+IMAGERY_GROUP_NAME = "Geo Blue Marble"
+_IMAGERY_KEY = "avl_geoviz_globe_imagery"
+_MANAGED_KEY = "avl_geoviz_imagery_material"
+# Node types the pre-group versions of this code put straight into the
+# globe material; a one-time migration removes those left unconnected.
+_LEGACY_IMAGERY_NODES = {"ShaderNodeUVMap", "ShaderNodeTexImage", "ShaderNodeMapping",
+                         "ShaderNodeRGBToBW", "ShaderNodeMix"}
 
-    material.use_nodes = True
-    nodes = material.node_tree.nodes
-    links = material.node_tree.links
+
+def _build_imagery_group(context, image, clouds_image, animate_clouds, period):
+    """(Re)build the "Geo Blue Marble" shader group: the globe image, with
+    optional (rotating) clouds mixed over it. Outputs Color and Clouds (the
+    cloud cover, 0-1), so a hand-made material can use the clouds too, e.g.
+    for a cloud shell or shadows."""
+    group = next((g for g in bpy.data.node_groups if g.get(_IMAGERY_KEY)), None)
+    if group is None:
+        group = bpy.data.node_groups.new(IMAGERY_GROUP_NAME, "ShaderNodeTree")
+        group[_IMAGERY_KEY] = True
+        iface = group.interface
+        clouds = iface.new_socket(name="Cloud Amount", in_out="INPUT", socket_type="NodeSocketFloat")
+        clouds.default_value, clouds.min_value, clouds.max_value = 1.0, 0.0, 1.0
+        clouds.subtype = "FACTOR"
+        color = iface.new_socket(name="Cloud Color", in_out="INPUT", socket_type="NodeSocketColor")
+        color.default_value = (0.92, 0.92, 0.94, 1.0)
+        iface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+        iface.new_socket(name="Clouds", in_out="OUTPUT", socket_type="NodeSocketFloat")
+    group.description = "Globe imagery (Blue Marble or a raster file) and clouds, by the globe's GeoUV map"
+    if group.animation_data is not None:
+        group.animation_data_clear()
+    nodes, links = group.nodes, group.links
     nodes.clear()
 
+    gin = nodes.new("NodeGroupInput")
+    gin.location = (-900, -300)
     uv_map = nodes.new("ShaderNodeUVMap")
     uv_map.uv_map = "GeoUV"
     uv_map.location = (-900, 0)
-
     image_tex = nodes.new("ShaderNodeTexImage")
     image_tex.image = image
     image_tex.interpolation = "Smart"
     image_tex.location = (-620, 200)
+    links.new(uv_map.outputs["UV"], image_tex.inputs["Vector"])
+    gout = nodes.new("NodeGroupOutput")
+    gout.location = (400, 0)
 
-    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
-    bsdf.location = (-120, 0)
-
-    output = nodes.new("ShaderNodeOutputMaterial")
-    output.location = (160, 0)
-
-    uv_out = _socket_by_name(uv_map.outputs, "UV")
-    tex_vec = _socket_by_name(image_tex.inputs, "Vector")
-    base_color_socket = _socket_by_name(image_tex.outputs, "Color")
-    bsdf_base = _socket_by_name(bsdf.inputs, "Base Color")
-    bsdf_out = _socket_by_name(bsdf.outputs, "BSDF")
-    out_surface = _socket_by_name(output.inputs, "Surface")
-
-    if uv_out is not None and tex_vec is not None:
-        links.new(uv_out, tex_vec)
-
-    if clouds_image_path:
-        clouds_image = bpy.data.images.load(clouds_image_path, check_existing=True)
-
-        # Own Mapping node (not a direct link to uv_map) so its rotation can
-        # be driven independently of the land texture underneath - that's
-        # the entire "clouds move" effect: a static cloud texture, slowly
-        # rotated, layered over an otherwise-static planet.
+    color = image_tex.outputs["Color"]
+    if clouds_image is not None:
+        # Own Mapping node so its rotation can be driven independently of
+        # the land texture: a static cloud texture, slowly rotated.
         cloud_mapping = nodes.new("ShaderNodeMapping")
         cloud_mapping.location = (-620, -280)
-        cloud_uv_in = _socket_by_name(cloud_mapping.inputs, "Vector")
-        cloud_uv_out = _socket_by_name(cloud_mapping.outputs, "Vector")
-        if uv_out is not None and cloud_uv_in is not None:
-            links.new(uv_out, cloud_uv_in)
-
+        links.new(uv_map.outputs["UV"], cloud_mapping.inputs["Vector"])
         if animate_clouds:
-            rotation_input = _socket_by_name(cloud_mapping.inputs, "Rotation")
-            period = max(1.0, float(cloud_rotation_period_frames))
-            fcurve = rotation_input.driver_add("default_value", 2)
+            fcurve = cloud_mapping.inputs["Rotation"].driver_add("default_value", 2)
             driver = fcurve.driver
             driver.type = "SCRIPTED"
             var = driver.variables.new()
@@ -2172,48 +2176,118 @@ def _ensure_texture_material(
             var.targets[0].id_type = "SCENE"
             var.targets[0].id = context.scene
             var.targets[0].data_path = "frame_current"
-            driver.expression = f"frame * (2 * pi / {period})"
-
+            driver.expression = f"frame * (2 * pi / {max(1.0, float(period))})"
         cloud_tex = nodes.new("ShaderNodeTexImage")
         cloud_tex.image = clouds_image
         cloud_tex.interpolation = "Smart"
         cloud_tex.location = (-380, -280)
-        cloud_tex_vec = _socket_by_name(cloud_tex.inputs, "Vector")
-        cloud_tex_color = _socket_by_name(cloud_tex.outputs, "Color")
-        if cloud_uv_out is not None and cloud_tex_vec is not None:
-            links.new(cloud_uv_out, cloud_tex_vec)
+        links.new(cloud_mapping.outputs["Vector"], cloud_tex.inputs["Vector"])
+        # The cloud image has no alpha (black = clear sky, white = cloud):
+        # its brightness is the cover.
+        cover = nodes.new("ShaderNodeRGBToBW")
+        cover.location = (-150, -280)
+        links.new(cloud_tex.outputs["Color"], cover.inputs["Color"])
+        amount = nodes.new("ShaderNodeMath")
+        amount.operation = "MULTIPLY"
+        amount.location = (0, -280)
+        links.new(cover.outputs["Val"], amount.inputs[0])
+        links.new(gin.outputs["Cloud Amount"], amount.inputs[1])
+        mix = nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.location = (150, -100)
+        links.new(amount.outputs[0], _socket_by_name_and_type(mix.inputs, "Factor", "VALUE"))
+        links.new(color, _socket_by_name_and_type(mix.inputs, "A", "RGBA"))
+        links.new(gin.outputs["Cloud Color"], _socket_by_name_and_type(mix.inputs, "B", "RGBA"))
+        color = _socket_by_name_and_type(mix.outputs, "Result", "RGBA")
+        links.new(amount.outputs[0], gout.inputs["Clouds"])
+    links.new(color, gout.inputs["Color"])
+    return group
 
-        cloud_factor_node = nodes.new("ShaderNodeRGBToBW")
-        cloud_factor_node.location = (-150, -280)
-        cloud_factor_in = _socket_by_name(cloud_factor_node.inputs, "Color")
-        cloud_factor_out = _socket_by_name(cloud_factor_node.outputs, "Val")
-        if cloud_tex_color is not None and cloud_factor_in is not None:
-            links.new(cloud_tex_color, cloud_factor_in)
 
-        # cloud_combined_2048.jpg has no alpha channel (black = clear sky,
-        # white = cloud) - its own brightness (via RGBToBW above) is the
-        # mix factor, not transparency.
-        cloud_mix = nodes.new("ShaderNodeMix")
-        cloud_mix.data_type = "RGBA"
-        cloud_mix.location = (100, -140)
-        mix_fac = _socket_by_name_and_type(cloud_mix.inputs, "Factor", "VALUE")
-        mix_a = _socket_by_name_and_type(cloud_mix.inputs, "A", "RGBA")
-        mix_b = _socket_by_name_and_type(cloud_mix.inputs, "B", "RGBA")
-        mix_result = _socket_by_name_and_type(cloud_mix.outputs, "Result", "RGBA")
-        if mix_b is not None:
-            mix_b.default_value = (0.92, 0.92, 0.94, 1.0)
-        if cloud_factor_out is not None and mix_fac is not None:
-            links.new(cloud_factor_out, mix_fac)
-        if base_color_socket is not None and mix_a is not None:
-            links.new(base_color_socket, mix_a)
+def _imagery_node(material):
+    return next(
+        (n for n in material.node_tree.nodes
+         if n.bl_idname == "ShaderNodeGroup" and n.node_tree is not None and n.node_tree.get(_IMAGERY_KEY)),
+        None,
+    )
 
-        base_color_socket = mix_result
 
-    if base_color_socket is not None and bsdf_base is not None:
-        links.new(base_color_socket, bsdf_base)
-    if bsdf_out is not None and out_surface is not None:
-        links.new(bsdf_out, out_surface)
+def _principled_node(material):
+    return next((n for n in material.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
 
+
+def _color_anchor(material, bsdf):
+    """Where globe imagery plugs in: under the Layers stack if it's in
+    front of the Base Color, else the Base Color itself."""
+    base = bsdf.inputs["Base Color"]
+    if base.is_linked:
+        node = base.links[0].from_node
+        if node.bl_idname == "ShaderNodeGroup" and node.node_tree is not None \
+                and node.node_tree.get("avl_geoviz_layer_stack", False):
+            return node.inputs["Color"]
+    return base
+
+
+def _remove_unused_legacy_nodes(material):
+    nodes = material.node_tree.nodes
+    changed = True
+    while changed:
+        changed = False
+        for node in list(nodes):
+            if node.bl_idname in _LEGACY_IMAGERY_NODES and not any(o.is_linked for o in node.outputs):
+                nodes.remove(node)
+                changed = True
+
+
+def _ensure_texture_material(
+    context,
+    material_name,
+    image_path,
+    clouds_image_path=None,
+    animate_clouds=False,
+    cloud_rotation_period_frames=500.0,
+):
+    """The globe material showing *image_path* (and clouds) through the
+    "Geo Blue Marble" group. Only that group is rebuilt: everything else in
+    an existing material (hand-made shading, the Layers stack, bump) is left
+    alone. A material from before the group existed is converted once: its
+    old texture nodes are replaced by the group."""
+    image = bpy.data.images.load(image_path, check_existing=True)
+    clouds_image = (
+        bpy.data.images.load(clouds_image_path, check_existing=True) if clouds_image_path else None
+    )
+    group = _build_imagery_group(context, image, clouds_image, animate_clouds, cloud_rotation_period_frames)
+
+    material = bpy.data.materials.get(material_name)
+    if material is None:
+        material = bpy.data.materials.new(material_name)
+    if material.node_tree is None:
+        material.use_nodes = True
+    tree = material.node_tree
+    if _imagery_node(material) is not None:
+        return material  # already showing the group, which was just rebuilt
+
+    bsdf = _principled_node(material)
+    if bsdf is None:
+        bsdf = tree.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (-120, 0)
+        output = next((n for n in tree.nodes if n.bl_idname == "ShaderNodeOutputMaterial"), None)
+        if output is None:
+            output = tree.nodes.new("ShaderNodeOutputMaterial")
+            output.location = (160, 0)
+        if not output.inputs["Surface"].is_linked:
+            tree.links.new(bsdf.outputs["BSDF"], output.inputs["Surface"])
+    node = tree.nodes.new("ShaderNodeGroup")
+    node.node_tree = group
+    node.label = IMAGERY_GROUP_NAME
+    node.location = (bsdf.location.x - 560, bsdf.location.y)
+    anchor = _color_anchor(material, bsdf)
+    for link in list(anchor.links):
+        tree.links.remove(link)
+    tree.links.new(node.outputs["Color"], anchor)
+    if not material.get(_MANAGED_KEY):
+        _remove_unused_legacy_nodes(material)
+        material[_MANAGED_KEY] = True
     return material
 
 
@@ -2243,7 +2317,7 @@ def _apply_texture_to_reference_globe(
     else:
         globe.data.materials.append(material)
 
-    # The material was rebuilt from scratch: put the Layers stack back.
+    # A new material needs the Layers stack (a kept one still has it).
     from . import geo_layers
 
     geo_layers.reattach_if_needed(material, context.scene)

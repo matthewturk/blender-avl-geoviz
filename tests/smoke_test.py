@@ -722,6 +722,64 @@ def height_layers():
     return f"globe raised {lift:.3f} units over the DEM at 100x; opacity, hiding and modifier ops right"
 
 
+def lookdev_hooks():
+    """Hand edits survive Apply Blue Marble and Globe Segments; scene values,
+    the Globe Anchor and the driven Geo Sun."""
+    import numpy as np
+    from mathutils import Vector
+
+    cw = sys.modules[PKG + ".country_wireframes"]
+    lookdev = sys.modules[PKG + ".geo_lookdev"]
+    scene = bpy.context.scene
+    settings = scene.country_wireframe_settings
+
+    image = bpy.data.images.new("smoke_globe", 8, 4)
+    image.pixels.foreach_set(np.tile((0.2, 0.4, 0.8, 1.0), 32).astype(np.float32))
+    path = os.path.join(tempfile.mkdtemp(), "globe.png")
+    image.filepath_raw, image.file_format = path, "PNG"
+    image.save()
+    globe = cw._apply_texture_to_reference_globe(bpy.context, settings, path)
+    material = globe.data.materials[0]
+    bsdf = cw._principled_node(material)
+    bsdf.inputs["Roughness"].default_value = 0.123
+    note = material.node_tree.nodes.new("ShaderNodeRGB")
+    note.name = "SmokeArtistNode"
+    material.node_tree.links.new(note.outputs[0], bsdf.inputs["Emission Color"])
+    cw._apply_texture_to_reference_globe(bpy.context, settings, path, clouds_image_path=path)
+    assert globe.data.materials[0] is material
+    assert abs(bsdf.inputs["Roughness"].default_value - 0.123) < 1e-6, "Blue Marble reset the material"
+    assert material.node_tree.nodes.get("SmokeArtistNode") is not None, "Blue Marble removed a hand-made node"
+
+    mesh = globe.data
+    mesh["smoke_note"] = "kept"
+    segments = settings.globe_segments
+    settings.globe_segments = 24
+    assert globe.data is mesh and mesh.get("smoke_note") == "kept", "Globe Segments replaced the mesh"
+    settings.globe_segments = segments
+
+    lookdev.publish_values(scene)
+    radius = scene["geo_globe_radius"]
+    assert radius > 0 and abs(scene["geo_units_per_meter"] - radius / 6_371_000.0) < 1e-12
+    assert bpy.ops.geo.add_globe_anchor() == {"FINISHED"}
+    assert abs(lookdev.find_anchor().scale[0] * max(globe.matrix_world.to_scale()) - radius) < 1e-6
+
+    assert bpy.ops.geo.add_sun() == {"FINISHED"}
+    sun_settings = scene.geo_sun_settings
+    sun_settings.year, sun_settings.month, sun_settings.day, sun_settings.hour = 2026, 6, 21, 18.0
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    depsgraph.update()
+    sun = sun_settings.sun.evaluated_get(depsgraph)
+    toward = (sun.matrix_world.to_3x3() @ Vector((0, 0, 1))).normalized()
+    expected = lookdev._unit(*lookdev.subsolar_point(2026, 6, 21, 18.0))
+    root = bpy.data.objects.get("GeoGlobeRoot")
+    if root is not None:
+        expected = root.matrix_world.to_3x3() @ expected
+    assert toward.dot(expected.normalized()) > 0.9999, toward
+    published = Vector(scene.world.evaluated_get(depsgraph)["geo_sun_direction"])
+    assert published.dot(toward) > 0.9999, published
+    return f"hand edits kept; globe radius {radius:g}; sun overhead at 23.4N 89.7W on 2026-06-21 18:00 UTC"
+
+
 def natural_earth():
     assert bpy.ops.object.refresh_geo_country_list() == {"FINISHED"}
     return f"{len(bpy.context.scene.country_wireframe_settings.country_items)} countries"
@@ -737,6 +795,7 @@ check("globe/flat node groups", globe_flat_node_groups)
 check("GeoTIFF layer", geotiff_layer)
 check("Layers list", layers_list)
 check("Height layers and surface modifiers", height_layers)
+check("Look dev hooks: hand edits kept, anchor, Geo Sun", lookdev_hooks)
 check("Fill Polygons, GeoTIFF extent, Globe Segments", fill_extent_segments)
 check("Area Imagery (fake tiles)", area_imagery)
 check("Area Imagery patches (fake tiles)", area_imagery_patches)

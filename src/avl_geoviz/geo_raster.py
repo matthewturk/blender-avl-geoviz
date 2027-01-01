@@ -721,7 +721,8 @@ def drape_raster(context, name, path, raster, targets, layer_uid=None, layer_nam
     entry = geo_layers.add_raster(context.scene, group, layer_name or name, uid=layer_uid, role=role)
     done, skipped = geo_layers.add_surfaces(targets, context.scene)
     no_faces, no_material = _faces_problems(context, targets)
-    unmapped = sum(1 for o in targets if "geo_lonlat_flat" not in o)
+    flat = context.scene.geo_coord_settings.coordinate_space == "FLAT"
+    unmapped = sum(1 for o in targets if "geo_lonlat_flat" not in o) if flat else 0
     w, h = raster["size"]
     kind = "data" if raster["is_data"] else "color"
     use = " as height" if entry.role == "HEIGHT" else ""
@@ -730,7 +731,7 @@ def drape_raster(context, name, path, raster, targets, layer_uid=None, layer_nam
         message += f", reprojected from {raster['reprojected_from']}"
     if skipped:
         message += f"; skipped {skipped} whose materials have no Principled BSDF"
-    if unmapped and context.scene.geo_coord_settings.coordinate_space == "FLAT":
+    if unmapped:
         message += (
             f"; {unmapped} object(s) weren't made by a GeoViz importer and are "
             "placed as if on the globe"
