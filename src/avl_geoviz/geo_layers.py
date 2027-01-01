@@ -14,6 +14,8 @@
   visibility.
 
 The list is top-first: the first raster is drawn over the ones below it.
+A raster is used as Color or as Height: height layers feed the stack's
+Height output (bump) and the Geo Displace modifier (geo_height).
 """
 
 import uuid
@@ -77,6 +79,34 @@ def _opacity_changed(self, _context):
     set_stack_opacity(_scene_of(self), self)
 
 
+def _rebuild_changed(self, _context):
+    rebuild_stack(_scene_of(self))
+
+
+def _member_images(layer):
+    for member in layer.members:
+        group = member.group
+        image = bpy.data.images.get(group.name[len(geo_raster.LAYER_GROUP_PREFIX):]) if group else None
+        if image is not None:
+            yield image
+
+
+def _role_changed(self, _context):
+    # Height is data: read 8-bit heightmaps as stored values, not as sRGB
+    # colors, and put back what they were for Color.
+    for image in _member_images(self):
+        if image.is_float:
+            continue
+        settings = image.colorspace_settings
+        if self.role == "HEIGHT" and settings.name != "Non-Color":
+            image["geo_color_space"] = settings.name
+            settings.name = "Non-Color"
+        elif self.role == "COLOR" and "geo_color_space" in image:
+            settings.name = image["geo_color_space"]
+            del image["geo_color_space"]
+    rebuild_stack(_scene_of(self))
+
+
 class GeoLayerMember(bpy.types.PropertyGroup):
     group: bpy.props.PointerProperty(type=bpy.types.NodeTree)
 
@@ -112,6 +142,77 @@ class GeoLayer(bpy.types.PropertyGroup):
     collection: bpy.props.PointerProperty(type=bpy.types.Collection)
     object: bpy.props.PointerProperty(type=bpy.types.Object)
 
+    # Raster role. Height layers raise the surfaces (bump in the shader,
+    # and displacement through a Geo Displace modifier) instead of
+    # coloring them.
+    role: bpy.props.EnumProperty(
+        name="Use As",
+        items=[
+            ("COLOR", "Color", "Drape the raster's colors over the layers below", "IMAGE_DATA", 0),
+            ("HEIGHT", "Height", "Use the raster's values as elevation", "MOD_DISPLACE", 1),
+        ],
+        default="COLOR",
+        update=_role_changed,
+    )
+
+    # Color effects (applied to the raster only, not what's below it).
+    brightness: bpy.props.FloatProperty(
+        name="Brightness", default=0.0, soft_min=-1.0, soft_max=1.0, update=_rebuild_changed,
+    )
+    contrast: bpy.props.FloatProperty(
+        name="Contrast", default=0.0, soft_min=-1.0, soft_max=1.0, update=_rebuild_changed,
+    )
+    saturation: bpy.props.FloatProperty(
+        name="Saturation", default=1.0, min=0.0, soft_max=2.0, update=_rebuild_changed,
+    )
+
+    # Height settings.
+    height_scale: bpy.props.FloatProperty(
+        name="Meters per Value",
+        description=(
+            "Meters of elevation per raster value: 1 for a DEM in meters, or "
+            "the full height range for a 0-1 heightmap image"
+        ),
+        default=1.0,
+        soft_min=-10000.0,
+        soft_max=10000.0,
+        update=_rebuild_changed,
+    )
+    height_offset: bpy.props.FloatProperty(
+        name="Offset",
+        description="Meters added after scaling (e.g. the elevation of value 0)",
+        default=0.0,
+        unit="LENGTH",
+        update=_rebuild_changed,
+    )
+    height_show: bpy.props.EnumProperty(
+        name="Show",
+        description="What the height layer also draws on the surface",
+        items=[
+            ("NONE", "Relief Only", "Only raise the surface"),
+            ("COLORS", "Colors", "Also drape the raster's colors (its color ramp for data rasters)"),
+            ("CONTOURS", "Contours", "Also draw contour lines"),
+        ],
+        default="NONE",
+        update=_rebuild_changed,
+    )
+    contour_interval: bpy.props.FloatProperty(
+        name="Interval", description="Meters between contour lines",
+        default=100.0, min=0.001, soft_max=5000.0, update=_rebuild_changed,
+    )
+    contour_width: bpy.props.FloatProperty(
+        name="Width", description="Line width, as a fraction of the interval",
+        default=0.05, min=0.001, max=0.5, update=_rebuild_changed,
+    )
+    contour_color: bpy.props.FloatVectorProperty(
+        name="Color", subtype="COLOR", size=4, min=0.0, max=1.0,
+        default=(0.1, 0.06, 0.02, 1.0), update=_rebuild_changed,
+    )
+
+
+def has_color_effects(layer):
+    return layer.brightness != 0.0 or layer.contrast != 0.0 or layer.saturation != 1.0
+
 
 # ---------------------------------------------------------------------------
 #  The raster stack
@@ -121,17 +222,33 @@ def _raster_layers(scene):
     return [layer for layer in scene.geo_layers if layer.kind == "RASTER"]
 
 
+def _ensure_interface(group):
+    """Color in -> Color and Height out. Files from before height layers
+    lack the Height output; adding it keeps existing links."""
+    iface = group.interface
+    sockets = [i for i in iface.items_tree if i.item_type == "SOCKET"]
+    if not any(i.in_out == "INPUT" and i.name == "Color" for i in sockets):
+        color_in = iface.new_socket(name="Color", in_out="INPUT", socket_type="NodeSocketColor")
+        color_in.default_value = (0.8, 0.8, 0.8, 1.0)
+    if not any(i.in_out == "OUTPUT" and i.name == "Color" for i in sockets):
+        iface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    if not any(i.in_out == "OUTPUT" and i.name == "Height" for i in sockets):
+        height = iface.new_socket(name="Height", in_out="OUTPUT", socket_type="NodeSocketFloat")
+        height.description = (
+            "Elevation of the height layers in the object's own units, "
+            "exaggerated (drives the material's bump)"
+        )
+
+
 def stack_group(scene, create=True):
-    """The scene's "Geo Layers" shader group (Color in -> Color out)."""
+    """The scene's "Geo Layers" shader group (Color in -> Color and Height
+    out)."""
     group = scene.geo_layer_stack
     if group is None and create:
         group = bpy.data.node_groups.new(STACK_GROUP_NAME, "ShaderNodeTree")
         group[_STACK_KEY] = True
         group.description = "The scene's raster layers, from AVL GeoViz's Layers list"
-        iface = group.interface
-        color_in = iface.new_socket(name="Color", in_out="INPUT", socket_type="NodeSocketColor")
-        color_in.default_value = (0.8, 0.8, 0.8, 1.0)
-        iface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+        _ensure_interface(group)
         scene.geo_layer_stack = group
         rebuild_stack(scene)
     return group
@@ -141,16 +258,60 @@ def _member_node_name(layer, index):
     return f"{layer.uid}:{index}"
 
 
+def _link_or_set(links, value, socket):
+    if isinstance(value, bpy.types.NodeSocket):
+        links.new(value, socket)
+    else:
+        socket.default_value = value
+
+
+def _op(nodes, links, operation, location, *args, name=None):
+    """A Math node computing *operation* of sockets and/or numbers."""
+    node = nodes.new("ShaderNodeMath")
+    node.operation = operation
+    node.location = location
+    if name:
+        node.name = node.label = name
+    for socket, value in zip(node.inputs, args):
+        _link_or_set(links, value, socket)
+    return node.outputs[0]
+
+
+def _mix(nodes, links, data_type, location, factor, a, b):
+    node = nodes.new("ShaderNodeMix")
+    node.data_type = data_type
+    node.location = location
+    kind = {"FLOAT": "Float", "RGBA": "Color"}[data_type]
+    _link_or_set(links, factor, geo_raster._socket(node.inputs, "Factor_Float"))
+    _link_or_set(links, a, geo_raster._socket(node.inputs, f"A_{kind}"))
+    _link_or_set(links, b, geo_raster._socket(node.inputs, f"B_{kind}"))
+    return geo_raster._socket(node.outputs, f"Result_{kind}")
+
+
+def _member_opacity_used(layer):
+    """Whether the member group's own Opacity input carries the layer's
+    opacity (otherwise it's 1 and a separate node applies it)."""
+    if layer.role == "HEIGHT":
+        return layer.height_show == "COLORS"
+    return not has_color_effects(layer)
+
+
 def rebuild_stack(scene):
-    """Rebuild the stack group from the list: visible rasters, bottom first."""
+    """Rebuild the stack group from the list, bottom first: color layers
+    chain into Color; height layers mix into Height (and may also draw
+    their colors or contours). Also rebuilds the Geometry Nodes copy of the
+    height layers the Geo Displace modifiers use."""
     group = stack_group(scene, create=False)
     if group is None:
         return
+    _ensure_interface(group)
+    height_settings = getattr(scene, "geo_height_settings", None)
     nodes, links = group.nodes, group.links
     nodes.clear()
     gin = nodes.new("NodeGroupInput")
     gin.location = (-300, 0)
-    previous = gin.outputs["Color"]
+    color = gin.outputs["Color"]
+    height = 0.0
     x = 0
     for layer in reversed(_raster_layers(scene)):
         if not layer.raster_visible:
@@ -158,18 +319,79 @@ def rebuild_stack(scene):
         for index, member in enumerate(layer.members):
             if member.group is None:
                 continue
+            name = _member_node_name(layer, index)
             node = nodes.new("ShaderNodeGroup")
             node.node_tree = member.group
-            node.name = _member_node_name(layer, index)
+            node.name = name
             node.label = layer.name
             node.location = (x, 0)
-            node.inputs["Opacity"].default_value = layer.opacity
-            links.new(previous, node.inputs["Color"])
-            previous = node.outputs["Color"]
-            x += 220
+            node.inputs["Opacity"].default_value = layer.opacity if _member_opacity_used(layer) else 1.0
+            links.new(color, node.inputs["Color"])
+            mask_op = None
+            if layer.role == "COLOR" and not has_color_effects(layer):
+                color = node.outputs["Color"]
+            elif layer.role == "COLOR":
+                # Adjust the raster where it covers (the member mixed at
+                # full strength), then mix that over what's below.
+                bc = nodes.new("ShaderNodeBrightContrast")
+                bc.location = (x, -220)
+                links.new(node.outputs["Color"], bc.inputs["Color"])
+                bc.inputs["Bright"].default_value = layer.brightness
+                bc.inputs["Contrast"].default_value = layer.contrast
+                hs = nodes.new("ShaderNodeHueSaturation")
+                hs.location = (x, -400)
+                hs.inputs["Saturation"].default_value = layer.saturation
+                links.new(bc.outputs["Color"], hs.inputs["Color"])
+                mask_op = _op(nodes, links, "MULTIPLY", (x, -580), node.outputs["Mask"], layer.opacity,
+                              name=f"{name}:op")
+                color = _mix(nodes, links, "RGBA", (x + 110, -300), mask_op, color, hs.outputs["Color"])
+            else:
+                value = _op(nodes, links, "MULTIPLY_ADD", (x, -220), node.outputs["Value"],
+                            layer.height_scale, layer.height_offset)
+                mask_op = _op(nodes, links, "MULTIPLY", (x, -400), node.outputs["Mask"], layer.opacity,
+                              name=f"{name}:op")
+                height = _mix(nodes, links, "FLOAT", (x + 110, -300), mask_op, height, value)
+                if layer.height_show == "COLORS":
+                    color = node.outputs["Color"]
+                elif layer.height_show == "CONTOURS":
+                    scaled = _op(nodes, links, "DIVIDE", (x, -580), value, layer.contour_interval)
+                    frac = _op(nodes, links, "FRACT", (x, -740), scaled)
+                    line = _op(nodes, links, "LESS_THAN", (x, -900), frac, layer.contour_width)
+                    strength = _op(nodes, links, "MULTIPLY", (x + 110, -820), line, mask_op)
+                    color = _mix(nodes, links, "RGBA", (x + 220, -600), strength, color,
+                                 tuple(layer.contour_color))
+            x += 330
+
     gout = nodes.new("NodeGroupOutput")
-    gout.location = (x + 100, 0)
-    links.new(previous, gout.inputs["Color"])
+    gout.location = (x + 500, 0)
+    links.new(color, gout.inputs["Color"])
+    if isinstance(height, bpy.types.NodeSocket):
+        if height_settings is not None and height_settings.clamp_sea_level:
+            height = _op(nodes, links, "MAXIMUM", (x, -300), height, 0.0)
+        exaggeration = nodes.new("ShaderNodeValue")
+        exaggeration.name = exaggeration.label = "Exaggeration"
+        exaggeration.location = (x, -500)
+        exaggeration.outputs[0].default_value = height_settings.exaggeration if height_settings else 1.0
+        units = geo_raster._object_attribute(nodes, "geo_units_per_meter", (x, -650))
+        scaled = _op(nodes, links, "MULTIPLY", (x + 200, -400), height, exaggeration.outputs[0])
+        scaled = _op(nodes, links, "MULTIPLY", (x + 350, -400), scaled, units.outputs["Fac"])
+        # What a Geo Displace modifier already moved the surface by (0
+        # without one): bump only the rest, so relief isn't shaded twice.
+        applied = nodes.new("ShaderNodeAttribute")
+        applied.attribute_type = "GEOMETRY"
+        applied.attribute_name = "geo_height_applied"
+        applied.location = (x + 350, -650)
+        scaled = _op(nodes, links, "SUBTRACT", (x + 500, -400), scaled, applied.outputs["Fac"])
+        links.new(scaled, gout.inputs["Height"])
+
+    from . import geo_height
+
+    geo_height.rebuild_field(scene)
+    geo_height.refresh_surfaces(scene)
+
+
+def has_height_layers(scene):
+    return any(layer.role == "HEIGHT" and layer.raster_visible for layer in _raster_layers(scene))
 
 
 def set_stack_opacity(scene, layer):
@@ -179,9 +401,17 @@ def set_stack_opacity(scene, layer):
     if group is None:
         return
     for index in range(len(layer.members)):
-        node = group.nodes.get(_member_node_name(layer, index))
-        if node is not None:
+        name = _member_node_name(layer, index)
+        node = group.nodes.get(name)
+        if node is not None and _member_opacity_used(layer):
             node.inputs["Opacity"].default_value = layer.opacity
+        op = group.nodes.get(f"{name}:op")
+        if op is not None:
+            op.inputs[1].default_value = layer.opacity
+    if layer.role == "HEIGHT":
+        from . import geo_height
+
+        geo_height.set_field_opacity(scene, layer)
 
 
 def texture_count(scene):
@@ -208,35 +438,82 @@ def stack_node(material):
     return next((n for n in material.node_tree.nodes if is_stack_node(n)), None)
 
 
+BUMP_NODE_NAME = "Geo Layers Bump"
+
+
+def _ensure_bump(material, scene):
+    """A Bump node fed by the stack's Height in front of the Principled
+    BSDF's Normal, so height layers shade as relief everywhere (EEVEE and
+    the viewport too) without any geometry change."""
+    tree = material.node_tree
+    node = stack_node(material)
+    bsdf = geo_raster._principled(material)
+    if node is None or bsdf is None or "Height" not in node.outputs:
+        return
+    bump = tree.nodes.get(BUMP_NODE_NAME)
+    if bump is None:
+        bump = tree.nodes.new("ShaderNodeBump")
+        bump.name = bump.label = BUMP_NODE_NAME
+        bump.location = (node.location.x, node.location.y - 260)
+        normal = bsdf.inputs["Normal"]
+        if normal.is_linked:
+            source = normal.links[0].from_socket
+            tree.links.remove(normal.links[0])
+            tree.links.new(source, bump.inputs["Normal"])
+        tree.links.new(bump.outputs["Normal"], normal)
+    if not bump.inputs["Height"].is_linked:
+        tree.links.new(node.outputs["Height"], bump.inputs["Height"])
+    settings = getattr(scene, "geo_height_settings", None)
+    bump.inputs["Strength"].default_value = settings.bump_strength if settings else 1.0
+    bump.inputs["Distance"].default_value = 1.0
+
+
+def _remove_bump(material):
+    tree = material.node_tree
+    bump = tree.nodes.get(BUMP_NODE_NAME) if tree is not None else None
+    if bump is None:
+        return
+    normal_in = bump.inputs["Normal"]
+    source = normal_in.links[0].from_socket if normal_in.is_linked else None
+    targets = [link.to_socket for link in bump.outputs["Normal"].links]
+    tree.nodes.remove(bump)
+    if source is not None:
+        for socket in targets:
+            tree.links.new(source, socket)
+
+
 def attach_stack(material, scene):
-    """Put the stack in front of the material's Principled BSDF Base Color.
+    """Put the stack in front of the material's Principled BSDF Base Color
+    (and its Height, through a Bump node, in front of the Normal).
     Returns False if the material has no Principled BSDF."""
     bsdf = geo_raster._principled(material)
     if bsdf is None:
         return False
-    if stack_node(material) is not None:
-        return True
-    tree = material.node_tree
-    node = tree.nodes.new("ShaderNodeGroup")
-    node.node_tree = stack_group(scene)
-    node.label = STACK_GROUP_NAME
-    node.location = (bsdf.location.x - 260, bsdf.location.y)
-    base = bsdf.inputs["Base Color"]
-    if base.is_linked:
-        source = base.links[0].from_socket
-        tree.links.remove(base.links[0])
-        tree.links.new(source, node.inputs["Color"])
-    else:
-        node.inputs["Color"].default_value = tuple(base.default_value)
-    tree.links.new(node.outputs["Color"], base)
+    if stack_node(material) is None:
+        tree = material.node_tree
+        node = tree.nodes.new("ShaderNodeGroup")
+        node.node_tree = stack_group(scene)
+        node.label = STACK_GROUP_NAME
+        node.location = (bsdf.location.x - 260, bsdf.location.y)
+        base = bsdf.inputs["Base Color"]
+        if base.is_linked:
+            source = base.links[0].from_socket
+            tree.links.remove(base.links[0])
+            tree.links.new(source, node.inputs["Color"])
+        else:
+            node.inputs["Color"].default_value = tuple(base.default_value)
+        tree.links.new(node.outputs["Color"], base)
+    _ensure_bump(material, scene)
     return True
 
 
 def detach_stack(material):
-    """Take the stack out of a material, reconnecting what was below it."""
+    """Take the stack (and its bump) out of a material, reconnecting what
+    was below it."""
     node = stack_node(material)
     if node is None:
         return
+    _remove_bump(material)
     tree = material.node_tree
     color_in = node.inputs["Color"]
     targets = [link.to_socket for link in node.outputs["Color"].links]
@@ -287,6 +564,9 @@ def add_surfaces(objects, scene):
         if any([attach_stack(m, scene) for m in materials]):
             done += 1
             sync_fill_material(obj)
+            from . import geo_height
+
+            geo_height.stamp_units(obj, scene)
         else:
             skipped += 1
     return done, skipped
@@ -320,18 +600,26 @@ def find_layer(scene, uid):
     return next((layer for layer in scene.geo_layers if layer.uid == uid), None)
 
 
-def add_raster(scene, layer_group, name, uid=None):
+def add_raster(scene, layer_group, name, uid=None, role=None):
     """Add *layer_group* (a geo_raster layer group) to the raster layer
-    *uid*, or as a new layer on top. A group already in a layer stays where
-    it is. Returns the layer."""
+    *uid*, or as a new layer on top, used as *role* (COLOR or HEIGHT; a new
+    layer defaults to COLOR). A group already in a layer stays where it is.
+    Returns the layer."""
     for layer in _raster_layers(scene):
         if any(m.group is layer_group for m in layer.members):
-            rebuild_stack(scene)
+            if role is not None and layer.role != role:
+                layer.role = role  # rebuilds
+            else:
+                rebuild_stack(scene)
             return layer
     layer = find_layer(scene, uid) if uid else None
     if layer is None:
         layer = _new_entry(scene, "RASTER", name)
     layer.members.add().group = layer_group
+    if role is not None and layer.role != role:
+        stack_group(scene)
+        layer.role = role  # converts the image's color space, rebuilds
+        return layer
     stack_group(scene)
     rebuild_stack(scene)
     return layer
@@ -632,7 +920,8 @@ class GEO_UL_layers(bpy.types.UIList):
     def draw_item(self, _context, layout, _data, item, _icon, _active_data, _active_prop, _index):
         row = layout.row(align=True)
         row.prop(item, "shown", text="", emboss=False, icon="HIDE_OFF" if item.shown else "HIDE_ON")
-        row.prop(item, "name", text="", emboss=False, icon=_ICONS[item.kind])
+        icon = "MOD_DISPLACE" if item.kind == "RASTER" and item.role == "HEIGHT" else _ICONS[item.kind]
+        row.prop(item, "name", text="", emboss=False, icon=icon)
         if item.kind == "RASTER":
             sub = row.row()
             sub.ui_units_x = 3
@@ -695,11 +984,30 @@ class VIEW3D_PT_geo_layers(_AVLGISPanel, bpy.types.Panel):
                     col.label(text=str(image["geo_source"]), icon="WORLD")
                 if image.get("geo_attribution"):
                     col.label(text=str(image["geo_attribution"]), icon="COPY_ID")
+            col.separator()
+            col.row().prop(layer, "role", expand=True)
             remap = first.nodes.get("Value Range") if first is not None else None
-            if remap is not None:
+            show_colors = layer.role == "COLOR" or layer.height_show == "COLORS"
+            if remap is not None and show_colors:
                 row = col.row(align=True)
                 row.prop(remap.inputs["From Min"], "default_value", text="Min")
                 row.prop(remap.inputs["From Max"], "default_value", text="Max")
+            if layer.role == "COLOR":
+                col.separator()
+                col.prop(layer, "brightness", slider=True)
+                col.prop(layer, "contrast", slider=True)
+                col.prop(layer, "saturation", slider=True)
+            else:
+                col.separator()
+                col.prop(layer, "height_scale")
+                col.prop(layer, "height_offset")
+                col.separator()
+                col.prop(layer, "height_show", text="")
+                if layer.height_show == "CONTOURS":
+                    row = col.row(align=True)
+                    row.prop(layer, "contour_interval")
+                    row.prop(layer, "contour_width")
+                    col.prop(layer, "contour_color")
         elif layer.kind == "COLLECTION" and layer.collection is not None:
             col.label(text=f"{len(layer.collection.all_objects)} object(s)", icon="OUTLINER_COLLECTION")
 

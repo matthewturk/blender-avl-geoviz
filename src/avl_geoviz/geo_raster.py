@@ -681,6 +681,14 @@ class OBJECT_OT_add_geotiff_layer(bpy.types.Operator, ImportHelper):
         min=64,
         max=16384,
     )
+    use_as: bpy.props.EnumProperty(
+        name="Use As",
+        items=[
+            ("COLOR", "Color", "Drape the raster's colors"),
+            ("HEIGHT", "Height", "Use its values as elevation (meters for a DEM; set the scale for a 0-1 heightmap)"),
+        ],
+        default="COLOR",
+    )
 
     def execute(self, context):
         targets = default_targets(context)
@@ -694,12 +702,13 @@ class OBJECT_OT_add_geotiff_layer(bpy.types.Operator, ImportHelper):
             return {"CANCELLED"}
 
         name = os.path.splitext(os.path.basename(self.filepath))[0]
-        _image, message, problems, _entry = drape_raster(context, name, self.filepath, raster, targets)
+        _image, message, problems, _entry = drape_raster(context, name, self.filepath, raster, targets,
+                                                         role=self.use_as)
         self.report({"WARNING"} if problems else {"INFO"}, message)
         return {"FINISHED"}
 
 
-def drape_raster(context, name, path, raster, targets, layer_uid=None, layer_name=None):
+def drape_raster(context, name, path, raster, targets, layer_uid=None, layer_name=None, role=None):
     """Add *raster* (from read_geotiff) to the scene's Layers list, shown on
     *targets* and on every other layer surface. With *layer_uid*, add it to
     that list entry (the patches of one imagery request) instead of making a
@@ -709,13 +718,14 @@ def drape_raster(context, name, path, raster, targets, layer_uid=None, layer_nam
 
     image = _image_from_raster(name, path, raster)
     group = build_layer_group(image)
-    entry = geo_layers.add_raster(context.scene, group, layer_name or name, uid=layer_uid)
+    entry = geo_layers.add_raster(context.scene, group, layer_name or name, uid=layer_uid, role=role)
     done, skipped = geo_layers.add_surfaces(targets, context.scene)
     no_faces, no_material = _faces_problems(context, targets)
     unmapped = sum(1 for o in targets if "geo_lonlat_flat" not in o)
     w, h = raster["size"]
     kind = "data" if raster["is_data"] else "color"
-    message = f"Added layer {entry.name} ({w}x{h} {kind}), shown on {done} object(s)"
+    use = " as height" if entry.role == "HEIGHT" else ""
+    message = f"Added layer {entry.name} ({w}x{h} {kind}){use}, shown on {done} object(s)"
     if raster["reprojected_from"]:
         message += f", reprojected from {raster['reprojected_from']}"
     if skipped:
